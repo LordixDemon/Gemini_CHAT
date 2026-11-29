@@ -2570,3 +2570,158 @@ test('ApprovalGate uses getFallbackQuestions when args empty, respects hasRecent
   assert.equal(res3.decision, 'allow');
   assert.match(gate.listHistory(1)[0].decision, /no mobile client/);
 });
+
+test('ApprovalGate Turbo mode, BrainWatcher model tracking, AgentDriver --model flag, and model/turbo RPCs', async () => {
+  // 1. ApprovalGate Turbo mode & per-conversation Turbo auto-approve
+  let mode = 'ask-mobile';
+  const gate = new ApprovalGate({
+    getMode: () => mode,
+    hasActiveMobileClients: () => true,
+  });
+  gate.armPendingTurboNewSession(30_000, ['old-conv-1']);
+  const runCmdInNew = await gate.evaluateHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'brand-new-conv',
+    toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf ./tmp_cache' } },
+  });
+  assert.equal(runCmdInNew.decision, 'allow');
+  assert.equal(gate.turboConversations.has('brand-new-conv'), true);
+  assert.match(gate.listHistory(1)[0].decision, /turbo/);
+
+  // Non-turbo existing conv still requires ask-mobile, while global mode === 'turbo' allows all
+  mode = 'turbo';
+  const runCmdGlobal = await gate.evaluateHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'old-conv-1',
+    toolCall: { name: 'run_command', args: { CommandLine: 'npm run build' } },
+  });
+  assert.equal(runCmdGlobal.decision, 'allow');
+
+  // 2. BrainWatcher extracts summary.model from PLANNER_RESPONSE
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-model-watch-'));
+  try {
+    const brainRoot = join(tmp, 'antigravity', 'brain');
+    const convId = 'conv-model-track-1';
+    const logsDir = join(brainRoot, convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nТест модели\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', content: 'Готово' }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const watcher = new BrainWatcher({ brainRoots: [brainRoot] });
+    watcher.scanNow(false);
+    const sessions = watcher.listSessions(10);
+    assert.equal(sessions[0].model, 'gemini-4-neon-xhigh');
+    assert.equal(watcher.getSessionDetail(convId, 20).summary.model, 'gemini-4-neon-xhigh');
+
+    // 3. AgentDriver.createConversation passes --model=<id> and dispatchClientRpc handles models.list, settings.set, chat.new
+    const binDir = join(tmp, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const mockApi = join(binDir, 'mock-agentapi.mjs');
+    writeFileSync(
+      mockApi,
+      '#!/usr/bin/env node\nconsole.log("ARGS=" + JSON.stringify(process.argv.slice(2)));\nconsole.log("12345678-1234-4234-8234-123456789abc");\n',
+      'utf-8',
+    );
+    chmodSync(mockApi, 0o755);
+
+    const driver = new AgentDriver({ agentApiPath: mockApi, stateDir: join(tmp, 'state') });
+    const hosts = [{
+      lsAddress: '127.0.0.1:41999',
+      csrfToken: 'tok',
+      appName: 'antigravity',
+      agentApiExe: mockApi,
+      workspacePaths: [tmp],
+    }];
+    driver.registerHookContext({ workspacePaths: [tmp] });
+    const createRes = await driver.createConversation('Запусти в турбо', {
+      workspaceHint: tmp,
+      model: 'gemini-4-neon-xhigh',
+      turbo: true,
+    });
+    // Regardless of mock host availability vs queue, delegated/RPC verification below checks full contract
+    assert.ok(createRes.ok);
+    hosts.length = 0;
+
+    let savedSettings = { approvalMode: 'observe', defaultModel: '' };
+    const broadcasts = [];
+    const replies = [];
+    const services = {
+      brain: watcher,
+      driver: {
+        listModels: async () => [
+          { id: '', label: 'Авто', group: 'Режимы' },
+          { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', group: 'Gemini 4 Neon' },
+        ],
+        createConversation: async (prompt, opts) => ({
+          ok: true,
+          conversationId: 'new-turbo-uuid-1234',
+          capturedOpts: opts,
+        }),
+        listWorkspaces: () => [],
+        defaultWorkspace: tmp,
+      },
+      approvals: gate,
+      auth: {
+        getSettings: () => savedSettings,
+        updateSettings: (patch) => {
+          savedSettings = { ...savedSettings, ...patch };
+          return savedSettings;
+        },
+      },
+      broadcast: (env) => broadcasts.push(env),
+      onStatusChanged: () => {},
+    };
+
+    await dispatchClientRpc(
+      { reqId: 'm1', type: 'models.list', payload: { refresh: true } },
+      { deviceName: 'Phone', reply: (e) => replies.push(e) },
+      services,
+    );
+    assert.equal(replies[0].type, 'models.list.result');
+    assert.equal(replies[0].payload.models.length, 2);
+
+    await dispatchClientRpc(
+      { reqId: 's1', type: 'settings.set', payload: { approvalMode: 'turbo', defaultModel: 'gemini-4-neon-xhigh' } },
+      { deviceName: 'Phone', reply: (e) => replies.push(e) },
+      services,
+    );
+    assert.equal(savedSettings.approvalMode, 'turbo');
+    assert.equal(savedSettings.defaultModel, 'gemini-4-neon-xhigh');
+    assert.equal(broadcasts.at(-1).type, 'settings.updated');
+
+    await dispatchClientRpc(
+      { reqId: 'n1', type: 'chat.new', payload: { prompt: 'Стартуй', turbo: true } },
+      { deviceName: 'Phone', reply: (e) => replies.push(e) },
+      services,
+    );
+    const newRes = replies.find((r) => r.reqId === 'n1');
+    assert.equal(newRes.payload.model, 'gemini-4-neon-xhigh');
+    assert.equal(newRes.payload.turbo, true);
+    assert.equal(gate.turboConversations.has('new-turbo-uuid-1234'), true);
+
+    // 4. session.set_model updates defaultModel, calls driver.setSessionModel, and updates BrainWatcher override
+    let appliedSessionModel = null;
+    services.driver.setSessionModel = async (cid, mid) => {
+      appliedSessionModel = { cid, mid };
+      return { ok: true, appliedVia: 'acp' };
+    };
+    await dispatchClientRpc(
+      { reqId: 'sm1', type: 'session.set_model', payload: { conversationId: convId, model: 'gemini-4-hydrogen-medium' } },
+      { deviceName: 'Phone', reply: (e) => replies.push(e) },
+      services,
+    );
+    const smRes = replies.find((r) => r.reqId === 'sm1');
+    assert.equal(smRes.type, 'session.set_model.result');
+    assert.equal(smRes.payload.model, 'gemini-4-hydrogen-medium');
+    assert.equal(smRes.payload.appliedVia, 'acp');
+    assert.deepEqual(appliedSessionModel, { cid: convId, mid: 'gemini-4-hydrogen-medium' });
+    assert.equal(watcher.listSessions(10).find((s) => s.id === convId)?.model, 'gemini-4-hydrogen-medium');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

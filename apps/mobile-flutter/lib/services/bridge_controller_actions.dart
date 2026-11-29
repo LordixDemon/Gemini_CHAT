@@ -3,6 +3,10 @@ part of 'bridge_controller.dart';
 extension BridgeControllerActions on BridgeController {
   void openSession(String conversationId) {
     activeConversationId = conversationId;
+    activeSessionModel = sessions
+        .where((s) => s.id == conversationId)
+        .map((s) => s.model.trim())
+        .firstWhere((m) => m.isNotEmpty, orElse: () => '');
     activeSteps = [];
     activeArtifacts = [];
     _submittedQuestionStepSeqs.clear();
@@ -41,8 +45,10 @@ extension BridgeControllerActions on BridgeController {
 
   void prepareNewSession() {
     activeConversationId = null;
+    activeSessionModel = '';
     activeSteps = [];
     activeArtifacts = [];
+    newChatTurbo = true;
     _submittedQuestionStepSeqs.clear();
     _optimisticBaselineSeq.clear();
     _nextOptimisticSeq = AgentStep.optimisticStepIndex;
@@ -351,12 +357,28 @@ extension BridgeControllerActions on BridgeController {
       _emitChange();
       _dispatchOrQueuePrompt(pending);
     } else {
+      final nextOptimisticSeq = _nextOptimisticSeq++;
+      _optimisticBaselineSeq[nextOptimisticSeq] = -1;
+      activeSteps = [
+        AgentStep(
+          seq: nextOptimisticSeq,
+          stepIndex: AgentStep.optimisticStepIndex,
+          role: 'user',
+          status: 'SENDING',
+          source: 'mobile',
+          thinking: '',
+          content: composed,
+          toolCalls: const [],
+        ),
+      ];
       final pending = PendingOutboundPrompt(
         reqId: reqId,
         conversationId: null,
         prompt: composed,
         workspace: targetWs,
-        optimisticSeq: null,
+        optimisticSeq: nextOptimisticSeq,
+        model: selectedModel,
+        turbo: newChatTurbo,
       );
       _pendingPrompts.add(pending);
       _emitChange();
@@ -426,6 +448,40 @@ extension BridgeControllerActions on BridgeController {
         BridgeController.validApprovalModes[(idx + 1) % BridgeController.validApprovalModes.length];
     setApprovalMode(next);
   }
+
+  void setDefaultModel(String modelId) {
+    final clean = modelId.trim();
+    selectedModel = clean;
+    _emitChange();
+    sendRpc('settings.set', {'defaultModel': clean});
+  }
+
+  void setSessionModel(String modelId, {String? conversationId}) {
+    final clean = modelId.trim();
+    selectedModel = clean;
+    final targetConv = (conversationId ?? activeConversationId ?? '').trim();
+    if (targetConv.isNotEmpty && clean.isNotEmpty) {
+      if (targetConv == activeConversationId) {
+        activeSessionModel = clean;
+      }
+      sessions = sessions
+          .map((s) => s.id == targetConv ? s.copyWith(model: clean) : s)
+          .toList();
+      _emitChange();
+      sendRpc('session.set_model', {'conversationId': targetConv, 'model': clean});
+    } else {
+      _emitChange();
+      sendRpc('settings.set', {'defaultModel': clean});
+    }
+  }
+
+  void setNewChatTurbo(bool enabled) {
+    if (newChatTurbo == enabled) return;
+    newChatTurbo = enabled;
+    _emitChange();
+  }
+
+  void refreshModels() => sendRpc('models.list', {'refresh': true});
 
   void decideApproval(String id, String decision) {
     sendRpc('approval.decide', {'id': id, 'decision': decision});

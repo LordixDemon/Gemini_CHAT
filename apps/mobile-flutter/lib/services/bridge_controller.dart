@@ -27,7 +27,7 @@ class BridgeController extends ChangeNotifier {
   static const int _maxTerminalOutputChars = 28000;
   static const int _maxTerminalHistory = 15;
   static const MethodChannel _androidChannel = MethodChannel('dev.antigravity.remote/android');
-  static const List<String> validApprovalModes = ['ask-mobile', 'auto-safe', 'observe'];
+  static const List<String> validApprovalModes = ['ask-mobile', 'auto-safe', 'observe', 'turbo'];
   static final RegExp _imageExtRe = RegExp(
     r'\.(png|jpe?g|webp|gif|heic|heif|bmp|svg)$',
     caseSensitive: false,
@@ -85,6 +85,11 @@ class BridgeController extends ChangeNotifier {
   String currentDeviceId = '';
 
   String approvalMode = 'ask-mobile';
+  List<ModelOption> availableModels = [];
+  String selectedModel = '';
+  String activeSessionModel = '';
+  String hostDefaultModel = '';
+  bool newChatTurbo = true;
   List<SessionSummary> sessions = [];
   bool loadingSessions = false;
   bool sessionsFromCache = false;
@@ -203,6 +208,85 @@ class BridgeController extends ChangeNotifier {
   final Set<int> _submittedQuestionStepSeqs = <int>{};
 
   bool isQuestionStepSubmitted(int stepSeq) => _submittedQuestionStepSeqs.contains(stepSeq);
+
+  String formatModelShortName(String modelId) {
+    final clean = modelId.trim();
+    if (clean.isEmpty) return 'Авто';
+    for (final m in availableModels) {
+      if (m.id == clean) {
+        return m.label.replaceAll(' (по умолчанию)', '');
+      }
+    }
+    return clean
+        .replaceFirst('gemini-pro-orchestrator-', 'Orch ')
+        .replaceFirst('gemini-pro-orchestrator', 'Orchestrator')
+        .replaceFirst('gemini-', 'G')
+        .replaceFirst('claude-', 'Claude ');
+  }
+
+  String get selectedModelLabel => formatModelShortName(selectedModel);
+
+  String get effectiveActiveModel {
+    final convId = activeConversationId;
+    if (convId != null && convId.isNotEmpty) {
+      if (activeSessionModel.isNotEmpty) return activeSessionModel;
+      for (final s in sessions) {
+        if (s.id == convId && s.model.isNotEmpty) return s.model;
+      }
+      if (selectedModel.isNotEmpty) return selectedModel;
+      return hostDefaultModel;
+    }
+    if (selectedModel.isNotEmpty) return selectedModel;
+    return hostDefaultModel;
+  }
+
+  String formatModelCompactPill(String modelId) {
+    final base = formatModelBaseName(modelId);
+    final effort = formatModelEffortLabel(modelId);
+    if (effort.isEmpty) return base;
+    return '$base · $effort';
+  }
+
+  List<ModelFamily> get modelFamilies => groupModelsIntoFamilies(availableModels);
+
+  String formatModelBaseName(String modelId) {
+    final clean = modelId.trim();
+    if (clean.isEmpty) return 'Авто';
+    for (final m in availableModels) {
+      if (m.id == clean) {
+        final base = cleanModelBaseDisplayName(m.label);
+        if (base.isNotEmpty) return base;
+      }
+    }
+    final split = splitModelIdAndEffort(clean);
+    final b = split.baseId;
+    if (b.isEmpty) return 'Авто';
+    for (final fam in modelFamilies) {
+      if (fam.baseId == b) return fam.displayName;
+    }
+    if (b == 'pro') return 'Pro';
+    if (b == 'flash') return 'Flash';
+    if (b == 'flash_lite') return 'Flash Lite';
+    if (b == 'gemini-pro-orchestrator') return 'Orchestrator';
+    if (b.startsWith('gemini-pro-orchestrator-')) {
+      return 'Orch ${b.substring('gemini-pro-orchestrator-'.length)}';
+    }
+    return b
+        .replaceFirst('gemini-4-', 'Gemini 4 ')
+        .replaceFirst('gemini-3.8-', 'Gemini 3.8 ')
+        .replaceFirst('claude-opus-', 'Claude Opus ')
+        .replaceFirst('claude-sonnet-', 'Claude Sonnet ')
+        .replaceAll('-', ' ')
+        .split(' ')
+        .where((w) => w.isNotEmpty)
+        .map((w) => w[0].toUpperCase() + w.substring(1))
+        .join(' ');
+  }
+
+  String formatModelEffortLabel(String modelId) {
+    final split = splitModelIdAndEffort(modelId);
+    return effortDisplayLabel(split.effort);
+  }
 
   void _emitChange() {
     if (_disposed) return;
@@ -983,6 +1067,10 @@ class BridgeController extends ChangeNotifier {
     pairedDevices = [];
     currentDeviceId = '';
     sessions = [];
+    availableModels = [];
+    selectedModel = '';
+    activeSessionModel = '';
+    hostDefaultModel = '';
     loadingSessions = false;
     sessionsFromCache = false;
     workspaces = [];
@@ -1138,6 +1226,8 @@ class BridgeController extends ChangeNotifier {
             }
           : <String, dynamic>{
               'prompt': item.prompt,
+              'turbo': item.turbo,
+              if (item.model.isNotEmpty) 'model': item.model,
               if (item.workspace != null && item.workspace!.isNotEmpty) 'workspace': item.workspace,
             };
       sendRpc(isExisting ? 'chat.send' : 'chat.new', payload, reqId: item.reqId);

@@ -75,7 +75,19 @@ export async function dispatchClientRpc(env, ctx, services) {
         break;
       }
       case 'session.detail': {
-        const detail = brain.getSessionDetail(p.conversationId, p.maxSteps || 300);
+        let detail = brain.getSessionDetail(p.conversationId, p.maxSteps || 300);
+        if (detail?.summary && !detail.summary.model) {
+          const fallbackModel =
+            auth?.getSettings?.().defaultModel ||
+            brain.listSessions(20).find((s) => s.model)?.model ||
+            '';
+          if (fallbackModel) {
+            detail = {
+              ...detail,
+              summary: { ...detail.summary, model: fallbackModel },
+            };
+          }
+        }
         ctx.reply(createEnvelope('session.detail.result', { detail }, reqId));
         break;
       }
@@ -109,10 +121,24 @@ export async function dispatchClientRpc(env, ctx, services) {
       case 'chat.new': {
         approvals?.clearStop?.('');
         brain?.clearSessionStopped?.('');
+        const turbo = p.turbo !== false;
+        const requestedModel = typeof p.model === 'string' ? p.model.trim() : '';
+        const model = requestedModel || (auth?.getSettings?.().defaultModel || '');
+        if (turbo && approvals?.armPendingTurboNewSession) {
+          const existingIds = brain ? brain.listSessions(200).map((s) => s.id) : [];
+          approvals.armPendingTurboNewSession(30_000, existingIds);
+        }
         const res = await runIdempotentChat(driver, reqId, () =>
-          driver.createConversation(p.prompt, { workspaceHint: p.workspace }),
+          driver.createConversation(p.prompt, {
+            workspaceHint: p.workspace,
+            model,
+            turbo,
+          }),
         );
-        ctx.reply(createEnvelope('chat.send.result', res, reqId));
+        if (turbo && res?.conversationId) {
+          approvals?.markConversationTurbo?.(res.conversationId);
+        }
+        ctx.reply(createEnvelope('chat.send.result', { ...res, model, turbo }, reqId));
         if (p.workspace) {
           const sessions = brain ? brain.listSessions(60) : [];
           broadcast(
@@ -245,9 +271,47 @@ export async function dispatchClientRpc(env, ctx, services) {
         ctx.reply(createEnvelope('changes.revert.result', res, reqId));
         break;
       }
+      case 'models.list': {
+        const models = await driver.listModels({ refresh: Boolean(p.refresh) });
+        const defaultModel = auth?.getSettings?.().defaultModel || '';
+        ctx.reply(createEnvelope('models.list.result', { models, defaultModel }, reqId));
+        break;
+      }
+      case 'session.set_model': {
+        const convId = typeof p.conversationId === 'string' ? p.conversationId.trim() : '';
+        const modelId = typeof p.model === 'string' ? p.model.trim() : '';
+        if (auth?.updateSettings) {
+          const next = auth.updateSettings({ defaultModel: modelId });
+          broadcast(createEnvelope('settings.updated', next));
+          onStatusChanged?.();
+        }
+        let applyRes = { ok: true, appliedVia: 'default-only' };
+        if (convId && modelId) {
+          const wsHint = brain?.getSessionWorkspaceHint?.(convId) || '';
+          if (typeof driver?.setSessionModel === 'function') {
+            applyRes = await driver.setSessionModel(convId, modelId, { workspaceHint: wsHint });
+          }
+          brain?.setSessionModelOverride?.(convId, modelId);
+        }
+        ctx.reply(
+          createEnvelope(
+            'session.set_model.result',
+            { ok: true, conversationId: convId, model: modelId, ...applyRes },
+            reqId,
+          ),
+        );
+        break;
+      }
       case 'settings.set': {
+        const patch = {};
         if (p.approvalMode && APPROVAL_MODES.includes(p.approvalMode)) {
-          const next = auth.updateSettings({ approvalMode: p.approvalMode });
+          patch.approvalMode = p.approvalMode;
+        }
+        if (typeof p.defaultModel === 'string') {
+          patch.defaultModel = p.defaultModel.trim();
+        }
+        if (Object.keys(patch).length > 0) {
+          const next = auth.updateSettings(patch);
           broadcast(createEnvelope('settings.updated', next));
           onStatusChanged();
         }

@@ -8,6 +8,7 @@ import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
 import 'chat_step_cards.dart';
+import 'model_picker_sheet.dart';
 import 'workspace_picker_sheet.dart';
 
 export 'workspace_picker_sheet.dart' show showWorkspacePickerSheet;
@@ -16,6 +17,7 @@ class AgentChatView extends StatefulWidget {
   final BridgeController controller;
   final void Function(String fileName) onOpenArtifact;
   final void Function(String path)? onOpenFileDiff;
+  final VoidCallback? onStartNewSession;
   final bool isActiveTab;
 
   const AgentChatView({
@@ -23,6 +25,7 @@ class AgentChatView extends StatefulWidget {
     required this.controller,
     required this.onOpenArtifact,
     this.onOpenFileDiff,
+    this.onStartNewSession,
     this.isActiveTab = true,
   });
 
@@ -321,6 +324,9 @@ class _AgentChatViewState extends State<AgentChatView> {
             !currentSession.workspaceName.startsWith('.'))
         ? currentSession.workspaceName
         : ctrl.activeWorkspaceName;
+    final effectiveChatModel = ctrl.effectiveActiveModel;
+    final headerBaseModelLabel = ctrl.formatModelBaseName(effectiveChatModel);
+    final headerEffortLabel = ctrl.formatModelEffortLabel(effectiveChatModel);
     final timelineEntries = _memoTimelineEntries;
     final sq = _chatSearchQuery.trim().toLowerCase();
     final filteredEntries = sq.isEmpty
@@ -378,55 +384,50 @@ class _AgentChatViewState extends State<AgentChatView> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 13,
+                        fontSize: 13.5,
                         fontWeight: FontWeight.w600,
                         color: TelemetryColors.textPrimary,
                       ),
                     ),
                   ),
-                  if (ctrl.workspaces.isNotEmpty || headerWorkspaceLabel != 'Проект') ...[
-                    const SizedBox(width: 8),
+                  if (ctrl.activeConversationId != null && widget.onStartNewSession != null) ...[
+                    const SizedBox(width: 6),
                     InkWell(
                       borderRadius: BorderRadius.circular(8),
-                      onTap: _showWorkspacePickerSheet,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-                        decoration: BoxDecoration(
-                          color: TelemetryColors.bgElevated,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: TelemetryColors.border),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.folder_outlined,
-                              size: 12,
-                              color: TelemetryColors.cyan,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        widget.onStartNewSession!();
+                      },
+                      child: Tooltip(
+                        message: 'Новый Турбо-чат',
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: TelemetryColors.live.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: TelemetryColors.live.withValues(alpha: 0.45),
                             ),
-                            const SizedBox(width: 4),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 118),
-                              child: Text(
-                                headerWorkspaceLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.add_rounded,
+                                size: 14,
+                                color: TelemetryColors.live,
+                              ),
+                              SizedBox(width: 2),
+                              Text(
+                                'Новый',
+                                style: TextStyle(
                                   fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: TelemetryColors.textSecondary,
+                                  fontWeight: FontWeight.w700,
+                                  color: TelemetryColors.live,
                                 ),
                               ),
-                            ),
-                            if (ctrl.workspaces.length > 1) ...[
-                              const SizedBox(width: 1),
-                              const Icon(
-                                Icons.arrow_drop_down_rounded,
-                                size: 14,
-                                color: TelemetryColors.textDim,
-                              ),
                             ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -472,6 +473,191 @@ class _AgentChatViewState extends State<AgentChatView> {
                     ),
                   ],
                 ],
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                height: 28,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => showModelPickerSheet(
+                        context,
+                        ctrl,
+                        currentSessionModel: effectiveChatModel,
+                        onStartNewChatWithModel: widget.onStartNewSession,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: TelemetryColors.bgElevated,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: TelemetryColors.border),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.auto_awesome_outlined,
+                              size: 12,
+                              color: TelemetryColors.accentBright,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              headerBaseModelLabel,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: TelemetryColors.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            const Icon(
+                              Icons.arrow_drop_down_rounded,
+                              size: 14,
+                              color: TelemetryColors.textDim,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => showModelPickerSheet(
+                        context,
+                        ctrl,
+                        currentSessionModel: effectiveChatModel,
+                        onStartNewChatWithModel: widget.onStartNewSession,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: TelemetryColors.cyan.withValues(alpha: 0.1),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: TelemetryColors.cyan.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.psychology_outlined,
+                              size: 13,
+                              color: TelemetryColors.cyan,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              headerEffortLabel.isNotEmpty ? headerEffortLabel : 'Мышление',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: TelemetryColors.cyan,
+                              ),
+                            ),
+                            const SizedBox(width: 1),
+                            const Icon(
+                              Icons.arrow_drop_down_rounded,
+                              size: 14,
+                              color: TelemetryColors.cyan,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (ctrl.activeConversationId == null) ...[
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          ctrl.setNewChatTurbo(!ctrl.newChatTurbo);
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: ctrl.newChatTurbo
+                                ? TelemetryColors.live.withValues(alpha: 0.14)
+                                : TelemetryColors.bgElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: ctrl.newChatTurbo
+                                  ? TelemetryColors.live.withValues(alpha: 0.45)
+                                  : TelemetryColors.border,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.bolt_rounded,
+                                size: 12.5,
+                                color: ctrl.newChatTurbo
+                                    ? TelemetryColors.live
+                                    : TelemetryColors.textDim,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                ctrl.newChatTurbo ? 'Турбо' : 'Обычный',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: ctrl.newChatTurbo
+                                      ? TelemetryColors.live
+                                      : TelemetryColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (ctrl.workspaces.isNotEmpty || headerWorkspaceLabel != 'Проект') ...[
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: _showWorkspacePickerSheet,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: TelemetryColors.bgElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: TelemetryColors.border),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.folder_outlined,
+                                size: 12,
+                                color: TelemetryColors.cyan,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                headerWorkspaceLabel,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: TelemetryColors.textSecondary,
+                                ),
+                              ),
+                              if (ctrl.workspaces.length > 1) ...[
+                                const SizedBox(width: 1),
+                                const Icon(
+                                  Icons.arrow_drop_down_rounded,
+                                  size: 14,
+                                  color: TelemetryColors.textDim,
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
               if (_searchOpen) ...[
                 const SizedBox(height: 6),
@@ -583,6 +769,18 @@ class _AgentChatViewState extends State<AgentChatView> {
                   onRefresh: ctrl.activeConversationId == null
                       ? null
                       : () => ctrl.openSession(ctrl.activeConversationId!),
+                  modelLabel: ctrl.formatModelBaseName(effectiveChatModel),
+                  effortLabel: ctrl.formatModelEffortLabel(effectiveChatModel),
+                  turboEnabled: ctrl.newChatTurbo,
+                  onToggleTurbo: () {
+                    HapticFeedback.selectionClick();
+                    ctrl.setNewChatTurbo(!ctrl.newChatTurbo);
+                  },
+                  onSelectModel: () => showModelPickerSheet(
+                    context,
+                    ctrl,
+                    currentSessionModel: effectiveChatModel,
+                  ),
                 )
               : filteredEntries.isEmpty
                   ? Center(

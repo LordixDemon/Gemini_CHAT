@@ -345,6 +345,8 @@ export class BridgeServer extends EventEmitter {
       this._wsHeartbeatTimer.unref?.();
     }
 
+    void this.driver.listModels().catch(() => {});
+
     return this.getControlStatus();
   }
 
@@ -470,6 +472,9 @@ export class BridgeServer extends EventEmitter {
         lanDevices: connectedLanDevices,
       },
       pairedDevices: this.auth.listDevices(),
+      defaultModel: settings.defaultModel || '',
+      resolvedDefaultModel: this._resolveDefaultModel(settings, this.brain.listSessions(20)),
+      availableModels: this.driver.getCachedModels(),
       pendingApprovals: this.approvals.listPending(),
       pendingQuestions: this.approvals.listPendingQuestions(),
       pendingChanges: this.changes.listPending(),
@@ -479,6 +484,20 @@ export class BridgeServer extends EventEmitter {
       recentApprovals: this.approvals.listHistory(10),
       sessions: this.brain.listSessions(20),
     };
+  }
+
+  _resolveDefaultModel(settings = {}, sessions = []) {
+    const explicit = typeof settings.defaultModel === 'string' ? settings.defaultModel.trim() : '';
+    if (explicit) return explicit;
+    const fromRecent = Array.isArray(sessions)
+      ? sessions.find((s) => typeof s?.model === 'string' && s.model.trim())?.model?.trim()
+      : '';
+    if (fromRecent) return fromRecent;
+    const cached = this.driver.getCachedModels();
+    const concrete = cached.find(
+      (m) => m.id && !['pro', 'flash', 'flash_lite'].includes(m.id),
+    );
+    return concrete?.id || '';
   }
 
   getSnapshotPayload() {
@@ -492,6 +511,9 @@ export class BridgeServer extends EventEmitter {
       cloudflareUrl:
         cfState.publicPairBaseUrl || cfState.edgeUrl || settings.cloudflareEdgeUrl || '',
       approvalMode: settings.approvalMode || 'ask-mobile',
+      defaultModel: settings.defaultModel || '',
+      resolvedDefaultModel: this._resolveDefaultModel(settings, sessions),
+      availableModels: this.driver.getCachedModels(),
       sessions,
       workspaces: this.driver.listWorkspaces(sessions),
       activeWorkspace: this.driver.defaultWorkspace,

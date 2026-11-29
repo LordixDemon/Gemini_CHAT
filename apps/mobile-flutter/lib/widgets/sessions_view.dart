@@ -574,6 +574,9 @@ class _SessionsViewState extends State<SessionsView> {
                       final sess = filtered[idx];
                       return _SessionTile(
                         session: sess,
+                        modelLabel: sess.model.isNotEmpty
+                            ? ctrl.formatModelCompactPill(sess.model)
+                            : '',
                         isSelected: sess.id == ctrl.activeConversationId,
                         isPinned: ctrl.isSessionPinned(sess.id),
                         showCachedBadge: isOffline && ctrl.isSessionCached(sess.id),
@@ -666,6 +669,7 @@ class _FilterChipPill extends StatelessWidget {
 
 class _SessionTile extends StatelessWidget {
   final SessionSummary session;
+  final String modelLabel;
   final bool isSelected;
   final bool isPinned;
   final bool showCachedBadge;
@@ -676,6 +680,7 @@ class _SessionTile extends StatelessWidget {
 
   const _SessionTile({
     required this.session,
+    this.modelLabel = '',
     required this.isSelected,
     required this.isPinned,
     required this.showCachedBadge,
@@ -837,6 +842,12 @@ class _SessionTile extends StatelessWidget {
                         icon: Icons.folder_outlined,
                         label: session.workspaceName,
                         accent: TelemetryColors.cyan,
+                      ),
+                    if (modelLabel.isNotEmpty)
+                      _MetaPill(
+                        icon: Icons.auto_awesome_outlined,
+                        label: modelLabel,
+                        accent: TelemetryColors.accentBright,
                       ),
                     _MetaPill(
                       icon: Icons.bolt_rounded,

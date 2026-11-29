@@ -37,7 +37,34 @@ export class ApprovalGate extends EventEmitter {
     this.pendingQuestions = new Map(); // id -> { item, resolve, timer }
     this.history = [];
     this.sessionAllowRules = new Set(); // `${conversationId}:${toolName}`
+    this.turboConversations = new Set(); // conversationId
+    this._pendingTurboNewUntilMs = 0;
+    this._knownNonTurboIds = new Set();
     this.stoppedConversations = new Map(); // convId ('*' for all) -> expiresAtMs
+  }
+
+  /**
+   * Marks a conversation as running in Turbo mode (auto-allows tool calls via hook).
+   */
+  markConversationTurbo(conversationId = '') {
+    const clean = String(conversationId || '').trim();
+    if (clean) {
+      this.turboConversations.add(clean);
+      this._knownNonTurboIds.delete(clean);
+    }
+  }
+
+  /**
+   * Arms a brief Turbo grace window right before `chat.new` launches so early PreToolUse hooks
+   * firing before `agentapi new-conversation` returns the new ID are still auto-approved.
+   */
+  armPendingTurboNewSession(ttlMs = 30_000, existingConvIds = []) {
+    this._pendingTurboNewUntilMs = Date.now() + ttlMs;
+    this._knownNonTurboIds = new Set(
+      Array.isArray(existingConvIds)
+        ? existingConvIds.map((id) => String(id || '').trim()).filter((id) => id && !this.turboConversations.has(id))
+        : [],
+    );
   }
 
   /**
@@ -240,6 +267,23 @@ export class ApprovalGate extends EventEmitter {
       return {
         decision: 'allow',
         reason: 'Staged in Antigravity Remote Pending Changes.',
+      };
+    }
+
+    // 1b. Turbo mode (global or per-conversation from mobile New Turbo Chat): auto-approve tools
+    const isPendingNewTurbo =
+      Date.now() < this._pendingTurboNewUntilMs &&
+      conversationId &&
+      conversationId !== 'global' &&
+      !this._knownNonTurboIds.has(conversationId);
+    if (isPendingNewTurbo) {
+      this.turboConversations.add(conversationId);
+    }
+    if (mode === 'turbo' || this.turboConversations.has(conversationId)) {
+      this._recordHistory({ toolName, summary, conversationId, decision: 'allow (turbo)' });
+      return {
+        decision: 'allow',
+        reason: 'Auto-approved in Turbo mode by Antigravity Remote.',
       };
     }
 

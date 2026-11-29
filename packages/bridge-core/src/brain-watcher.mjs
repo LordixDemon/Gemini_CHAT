@@ -466,6 +466,18 @@ export class BrainWatcher extends EventEmitter {
     };
   }
 
+  setSessionModelOverride(conversationId, modelId) {
+    const cleanId = String(conversationId || '').trim();
+    const cleanModel = String(modelId || '').trim();
+    if (!cleanId || !cleanModel) return false;
+    const entry = this._cache.get(cleanId);
+    if (!entry) return false;
+    entry.lastModel = cleanModel;
+    entry.summary = { ...entry.summary, model: cleanModel };
+    this.emit('sessions_updated', this.listSessions());
+    return true;
+  }
+
   getSessionWorkspaceHint(conversationId) {
     if (!CONV_ID_RE.test(String(conversationId || ''))) return '';
     const entry = this._cache.get(conversationId);
@@ -717,6 +729,7 @@ export class BrainWatcher extends EventEmitter {
     let title = continuing ? prev.title : '';
     let workspaceHint = continuing ? prev.workspaceHint : '';
     let lastActivity = continuing ? prev.lastActivity : '';
+    let lastModel = continuing ? (prev.lastModel || '') : '';
     let pendingSubagentOutputScan = continuing ? prev.pendingSubagentOutputScan : false;
     let pendingQuestionSeq = continuing ? (prev.pendingQuestionSeq ?? null) : null;
     let updatedQuestionVisibleIdx = null;
@@ -884,6 +897,12 @@ export class BrainWatcher extends EventEmitter {
         }
       } else if (type === 'PLANNER_RESPONSE') {
         resolvePendingQuestion([]);
+        if (typeof obj.model === 'string') {
+          const mClean = obj.model.trim();
+          if (mClean && mClean !== '\\') {
+            lastModel = mClean;
+          }
+        }
         const rawTools = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
         pendingSubagentOutputScan = false;
         let hasQuestionPrompt = false;
@@ -1062,6 +1081,7 @@ export class BrainWatcher extends EventEmitter {
       updatedAt: new Date(latestMtimeMs).toISOString(),
       isSubagent,
       hasPendingQuestion,
+      model: lastModel,
     };
 
     return {
@@ -1076,6 +1096,7 @@ export class BrainWatcher extends EventEmitter {
       title,
       workspaceHint,
       lastActivity,
+      lastModel,
       pendingSubagentOutputScan,
       pendingQuestionSeq,
       updatedQuestionVisibleIdx,

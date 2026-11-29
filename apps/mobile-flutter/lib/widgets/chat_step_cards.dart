@@ -40,6 +40,11 @@ class ChatEmptyHero extends StatelessWidget {
   final bool hasMultipleWorkspaces;
   final VoidCallback onSwitchWorkspace;
   final VoidCallback? onRefresh;
+  final String modelLabel;
+  final String effortLabel;
+  final bool turboEnabled;
+  final VoidCallback? onToggleTurbo;
+  final VoidCallback? onSelectModel;
 
   const ChatEmptyHero({
     super.key,
@@ -49,6 +54,11 @@ class ChatEmptyHero extends StatelessWidget {
     required this.hasMultipleWorkspaces,
     required this.onSwitchWorkspace,
     this.onRefresh,
+    this.modelLabel = '',
+    this.effortLabel = '',
+    this.turboEnabled = true,
+    this.onToggleTurbo,
+    this.onSelectModel,
   });
 
   @override
@@ -56,9 +66,10 @@ class ChatEmptyHero extends StatelessWidget {
     final String heading;
     final String subtitle;
     if (isNew) {
-      heading = 'Запустите новую задачу';
-      subtitle =
-          'Агент выполнит задачу локально на вашем Mac и пришлёт запрос подтверждения на телефон.';
+      heading = turboEnabled ? 'Новый чат · Турбо' : 'Запустите новую задачу';
+      subtitle = turboEnabled
+          ? 'Команды и правки в новом чате выполняются автоматически без лишних подтверждений.'
+          : 'Агент выполнит задачу локально на вашем Mac и пришлёт запрос подтверждения на телефон.';
     } else if (isLoading) {
       heading = 'Загрузка истории шагов…';
       subtitle = 'Синхронизируем историю и артефакты диалога с вашим Mac.';
@@ -80,11 +91,15 @@ class ChatEmptyHero extends StatelessWidget {
                 shape: BoxShape.circle,
                 gradient: LinearGradient(
                   colors: [
-                    TelemetryColors.accent.withValues(alpha: 0.25),
+                    (isNew && turboEnabled ? TelemetryColors.live : TelemetryColors.accent)
+                        .withValues(alpha: 0.25),
                     TelemetryColors.cyan.withValues(alpha: 0.12),
                   ],
                 ),
-                border: Border.all(color: TelemetryColors.accent.withValues(alpha: 0.35)),
+                border: Border.all(
+                  color: (isNew && turboEnabled ? TelemetryColors.live : TelemetryColors.accent)
+                      .withValues(alpha: 0.35),
+                ),
               ),
               child: !isNew && isLoading
                   ? Padding(
@@ -97,9 +112,11 @@ class ChatEmptyHero extends StatelessWidget {
                         color: TelemetryColors.accentBright,
                       ),
                     )
-                  : const Icon(
-                      Icons.auto_awesome_rounded,
-                      color: TelemetryColors.accentBright,
+                  : Icon(
+                      isNew && turboEnabled ? Icons.bolt_rounded : Icons.auto_awesome_rounded,
+                      color: isNew && turboEnabled
+                          ? TelemetryColors.live
+                          : TelemetryColors.accentBright,
                       size: 26,
                     ),
             ),
@@ -130,38 +147,160 @@ class ChatEmptyHero extends StatelessWidget {
                 label: const Text('Обновить'),
               ),
             ],
-            if (isNew && workspaceName != 'Проект') ...[
+            if (isNew) ...[
               const SizedBox(height: 14),
-              InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: hasMultipleWorkspaces ? onSwitchWorkspace : null,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: TelemetryColors.bgPanel,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: TelemetryColors.borderStrong),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.folder_outlined, size: 15, color: TelemetryColors.cyan),
-                      const SizedBox(width: 6),
-                      Text(
-                        'Проект: $workspaceName',
-                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-                      ),
-                      if (hasMultipleWorkspaces) ...[
-                        const SizedBox(width: 4),
-                        const Icon(
-                          Icons.unfold_more_rounded,
-                          size: 14,
-                          color: TelemetryColors.textDim,
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (onToggleTurbo != null)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: onToggleTurbo,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: turboEnabled
+                              ? TelemetryColors.live.withValues(alpha: 0.14)
+                              : TelemetryColors.bgPanel,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: turboEnabled
+                                ? TelemetryColors.live.withValues(alpha: 0.55)
+                                : TelemetryColors.borderStrong,
+                          ),
                         ),
-                      ],
-                    ],
-                  ),
-                ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.bolt_rounded,
+                              size: 15,
+                              color: turboEnabled
+                                  ? TelemetryColors.live
+                                  : TelemetryColors.textSecondary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              turboEnabled ? 'Турбо: ВКЛ' : 'Турбо: ВЫКЛ',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: turboEnabled
+                                    ? TelemetryColors.live
+                                    : TelemetryColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  if (onSelectModel != null) ...[
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: onSelectModel,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: TelemetryColors.bgPanel,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: TelemetryColors.borderStrong),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.auto_awesome_outlined,
+                              size: 14,
+                              color: TelemetryColors.accentBright,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              'Модель: ${modelLabel.isNotEmpty ? modelLabel : 'Авто'}',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(width: 2),
+                            const Icon(
+                              Icons.unfold_more_rounded,
+                              size: 14,
+                              color: TelemetryColors.textDim,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: onSelectModel,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: TelemetryColors.bgPanel,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: TelemetryColors.borderStrong),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.psychology_outlined,
+                              size: 14.5,
+                              color: TelemetryColors.cyan,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              'Мышление: ${effortLabel.isNotEmpty ? effortLabel : 'Авто'}',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(width: 2),
+                            const Icon(
+                              Icons.unfold_more_rounded,
+                              size: 14,
+                              color: TelemetryColors.textDim,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (workspaceName != 'Проект')
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: hasMultipleWorkspaces ? onSwitchWorkspace : null,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: TelemetryColors.bgPanel,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: TelemetryColors.borderStrong),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.folder_outlined,
+                              size: 15,
+                              color: TelemetryColors.cyan,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Проект: $workspaceName',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                            if (hasMultipleWorkspaces) ...[
+                              const SizedBox(width: 4),
+                              const Icon(
+                                Icons.unfold_more_rounded,
+                                size: 14,
+                                color: TelemetryColors.textDim,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ],
           ],

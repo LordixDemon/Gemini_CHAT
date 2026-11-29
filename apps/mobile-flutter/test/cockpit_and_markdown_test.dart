@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:antigravity_remote/main.dart';
 import 'package:antigravity_remote/models/remote_models.dart';
+import 'package:antigravity_remote/screens/cockpit_screen.dart';
 import 'package:antigravity_remote/services/bridge_controller.dart';
 import 'package:antigravity_remote/widgets/interactive_question_card.dart';
 import 'package:antigravity_remote/widgets/markdown_view.dart';
@@ -449,10 +450,10 @@ void main() => runApp(const App());
 
     expect(find.text('Сессий пока нет'), findsOneWidget);
 
-    // Tap "Новый" button -> switches to empty new Chat hero
+    // Tap "Новый" button -> switches to empty new Turbo Chat hero
     await tester.tap(find.text('Новый'));
     await tester.pump();
-    expect(find.text('Запустите новую задачу'), findsOneWidget);
+    expect(find.text('Новый чат · Турбо'), findsOneWidget);
 
     // Switch to Git Diff -> shows clean tree state
     ctrl.workspacePath = '/Users/dev/clean-repo';
@@ -1195,6 +1196,8 @@ void main() => runApp(const App());
   });
 
   testWidgets('InteractiveQuestionCard handles pending multi-select/custom answers and answered history', _pumpInteractiveQuestionTest);
+
+  testWidgets('ModelPickerSheet selects defaultModel and Chat + opens New Turbo Chat', _pumpModelAndTurboTest);
 }
 
 class _FailingOrSlowSocket implements RpcSocketTransport {
@@ -1443,6 +1446,134 @@ Future<void> _pumpInteractiveQuestionTest(WidgetTester tester) async {
   await tester.pump();
   final sentFwd = sock.sent.lastWhere((e) => e['type'] == 'question.forward_desktop');
   expect(sentFwd['payload']['id'], 'qst_widget_2');
+
+  ctrl.dispose();
+}
+
+Future<void> _pumpModelAndTurboTest(WidgetTester tester) async {
+  SharedPreferences.setMockInitialValues({});
+  late WidgetFakeSocket sock;
+  final ctrl = BridgeController(
+    httpClient: MockClient((_) async => http.Response('{"ok":true}', 200)),
+    socketFactory: (_) => sock = WidgetFakeSocket(),
+  );
+  await ctrl.init();
+  await ctrl.connectToMachine(
+    const SavedMachine(
+      machineId: 'mach_m',
+      machineName: 'Mac',
+      lanUrl: 'http://192.168.1.7:7443',
+      cloudflareUrl: '',
+      sessionId: 'mach_m',
+      deviceToken: 'tok_m',
+      lastConnectedAtMs: 1000,
+    ),
+  );
+  sock.incoming.add(
+    jsonEncode({
+      'v': 'arp.v1',
+      'type': 'server.hello',
+      'payload': {
+        'machineId': 'mach_m',
+        'machineName': 'Mac',
+        'approvalMode': 'observe',
+        'defaultModel': '',
+        'resolvedDefaultModel': 'gemini-4-hydrogen-high',
+        'availableModels': [
+          {'id': '', 'label': 'Авто (по умолчанию)', 'group': 'Режимы'},
+          {'id': 'gemini-4-hydrogen-high', 'label': 'Gemini 4 Hydrogen (High)', 'group': 'Gemini 4 Hydrogen'},
+          {'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)', 'group': 'Gemini 4 Neon'},
+          {'id': 'gemini-4-neon-xhigh', 'label': 'Gemini 4 Neon (XHigh)', 'group': 'Gemini 4 Neon'},
+        ],
+        'sessions': [
+          {
+            'id': 'conv_existing_1',
+            'title': 'Existing Chat',
+            'status': 'idle',
+            'stepCount': 2,
+            'lastActivity': 'Idle',
+            'artifactCount': 0,
+            'updatedAtMs': 1700000000000,
+            'model': 'gemini-4-hydrogen-high',
+          },
+        ],
+        'workspaces': const [],
+        'activeWorkspace': '/Users/m4/proj',
+        'pendingApprovals': const [],
+        'pendingChanges': const [],
+      },
+    }),
+  );
+
+  await tester.pumpWidget(MaterialApp(home: CockpitScreen(controller: ctrl)));
+  await tester.pumpAndSettle();
+
+  // 0. Session tile immediately shows current model pill
+  expect(find.text('Gemini 4 Hydrogen · High'), findsOneWidget);
+
+  // 1. Open existing chat -> 2-row header shows separate Model pill & Thinking pill + "Новый" button
+  await tester.tap(find.text('Existing Chat'));
+  await tester.pump();
+  sock.incoming.add(
+    jsonEncode({
+      'v': 'arp.v1',
+      'type': 'session.detail.result',
+      'payload': {
+        'detail': {
+          'summary': {
+            'id': 'conv_existing_1',
+            'title': 'Existing Chat',
+            'status': 'idle',
+            'stepCount': 1,
+            'model': 'gemini-4-hydrogen-high',
+          },
+          'steps': [
+            {'seq': 0, 'stepIndex': 0, 'role': 'assistant', 'status': 'DONE', 'content': 'Готово'},
+          ],
+          'artifacts': const [],
+        },
+      },
+    }),
+  );
+  await tester.pumpAndSettle();
+
+  expect(find.text('Gemini 4 Hydrogen'), findsOneWidget);
+  expect(find.text('High'), findsOneWidget);
+  await tester.tap(find.text('High'));
+  await tester.pumpAndSettle();
+
+  // Model & Thinking picker sheet shows active "Текущая:" pill + Thinking selector + Base Model list
+  expect(find.text('Модель и мышление'), findsOneWidget);
+  expect(find.text('Текущая: Gemini 4 Hydrogen · High'), findsOneWidget);
+  expect(find.text('Уровень мышления (Thinking)'), findsOneWidget);
+  expect(find.text('Extra'), findsOneWidget);
+  await tester.tap(find.text('Gemini 4 Neon').last);
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Extra'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Применить (Gemini 4 Neon)'));
+  await tester.pumpAndSettle();
+
+  final setModelRpc = sock.sent.lastWhere((e) => e['type'] == 'session.set_model');
+  expect(setModelRpc['payload']['conversationId'], 'conv_existing_1');
+  expect(setModelRpc['payload']['model'], 'gemini-4-neon-xhigh');
+
+  // 2. Tap "Новый" button in chat header -> switches straight into New Turbo Chat hero showing both Model & Thinking chips
+  await tester.tap(find.byTooltip('Новый Турбо-чат'));
+  await tester.pumpAndSettle();
+
+  expect(find.text('Новый чат · Турбо'), findsOneWidget);
+  expect(find.text('Турбо: ВКЛ'), findsOneWidget);
+  expect(find.text('Модель: Gemini 4 Neon'), findsOneWidget);
+  expect(find.text('Мышление: Extra'), findsOneWidget);
+
+  // Toggle Turbo chip on hero -> verifies toggle responsiveness
+  await tester.tap(find.text('Турбо: ВКЛ'));
+  await tester.pumpAndSettle();
+  expect(find.text('Турбо: ВЫКЛ'), findsOneWidget);
+  await tester.tap(find.text('Турбо: ВЫКЛ'));
+  await tester.pumpAndSettle();
+  expect(find.text('Турбо: ВКЛ'), findsOneWidget);
 
   ctrl.dispose();
 }

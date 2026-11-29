@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { DEFAULT_MODEL_TIERS, parseAgyModelsOutput } from '@agy-remote/protocol';
 import { AcpSessionRunner } from './acp-runner.mjs';
 import {
   HostRegistry,
@@ -40,6 +41,7 @@ export class AgentDriver {
   #acpRunner;
   /** @type {Map<string, Array<{ id: string, prompt: string, createdAt: number }>>} */
   #pendingDesktopMirrors = new Map();
+  #modelsCache = { ts: 0, models: [...DEFAULT_MODEL_TIERS] };
 
   /**
    * @param {{
@@ -92,6 +94,50 @@ export class AgentDriver {
       isSessionStopped: opts.isSessionStopped,
       onTurnActivity: opts.onTurnActivity,
     });
+  }
+
+  getCachedModels() {
+    return this.#modelsCache.models;
+  }
+
+  /**
+   * Lists available Antigravity models via `agy models`, merged with standard tier aliases
+   * and cached for 5 minutes. Falls back cleanly to standard tiers when `agy` is unavailable.
+   */
+  async listModels({ refresh = false } = {}) {
+    const now = Date.now();
+    if (!refresh && this.#modelsCache.ts > 0 && now - this.#modelsCache.ts < 5 * 60_000) {
+      return this.#modelsCache.models;
+    }
+    const agyBin = this.#acpRunner?.resolveAgyBinary();
+    const merged = [...DEFAULT_MODEL_TIERS];
+    const seen = new Set(merged.map((m) => m.id));
+    if (agyBin) {
+      try {
+        const cleanEnv = {};
+        for (const [k, v] of Object.entries(process.env)) {
+          if (v !== undefined && !k.startsWith('ANTIGRAVITY_') && k !== 'AGY_ENABLE_HUB') {
+            cleanEnv[k] = v;
+          }
+        }
+        const { stdout } = await execFileAsync(agyBin, ['models'], {
+          timeout: 8000,
+          windowsHide: true,
+          env: cleanEnv,
+        });
+        for (const m of parseAgyModelsOutput(stdout)) {
+          if (!seen.has(m.id)) {
+            seen.add(m.id);
+            merged.push(m);
+          }
+        }
+        this.#modelsCache = { ts: Date.now(), models: merged };
+        return merged;
+      } catch {
+        // Keep cached or default tiers on CLI timeout/failure
+      }
+    }
+    return this.#modelsCache.models;
   }
 
   getRegisteredHostsSummary() {
@@ -442,8 +488,9 @@ export class AgentDriver {
     return { ok: false, lastErr, discoveredWorkspace };
   }
 
-  async _tryCreateConversationViaHosts(cleanPrompt, workspaceHint = '') {
+  async _tryCreateConversationViaHosts(cleanPrompt, workspaceHint = '', opts = {}) {
     const normHint = workspaceHint && existsSync(workspaceHint) ? resolve(workspaceHint) : '';
+    const modelArg = typeof opts.model === 'string' && opts.model.trim() ? [`--model=${opts.model.trim()}`] : [];
     let candidates = this.#hosts.buildCandidateHosts('', normHint);
     if (normHint && this.#acpRunner?.resolveAgyBinary()) {
       const normSlash = normHint.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -469,7 +516,7 @@ export class AgentDriver {
       const runCreate = async (pidToUse) => {
         const { stdout, stderr } = await execFileAsync(
           file,
-          [...prefixArgs, 'new-conversation', ...promptArgs],
+          [...prefixArgs, 'new-conversation', ...modelArg, ...promptArgs],
           {
             timeout: 15000,
             windowsHide: true,
@@ -545,14 +592,16 @@ export class AgentDriver {
     return attempt;
   }
 
-  async _createDirect(cleanPrompt, targetWorkspace = '') {
-    const attempt = await this._tryCreateConversationViaHosts(cleanPrompt, targetWorkspace);
+  async _createDirect(cleanPrompt, targetWorkspace = '', opts = {}) {
+    const attempt = await this._tryCreateConversationViaHosts(cleanPrompt, targetWorkspace, opts);
     if (attempt.ok) return attempt;
 
     if (this.#acpRunner?.resolveAgyBinary()) {
       try {
         return await this.#acpRunner.createConversation(cleanPrompt, {
           workspace: this.#workspaceOps.resolveWorkspace(targetWorkspace),
+          model: typeof opts.model === 'string' ? opts.model.trim() : '',
+          turbo: opts.turbo !== false,
         });
       } catch (acpErr) {
         return { ok: false, lastErr: acpErr };
@@ -654,16 +703,20 @@ export class AgentDriver {
       this.setDefaultWorkspace(wsHint);
     }
     const targetWorkspace = wsHint || this.defaultWorkspace;
+    const model = typeof opts.model === 'string' ? opts.model.trim() : '';
+    const turbo = opts.turbo !== false;
 
     if (this.delegatedExecutor) {
       return this.delegatedExecutor({
         action: 'new-conversation',
         prompt: cleanPrompt,
         workspaceHint: targetWorkspace,
+        model,
+        turbo,
       });
     }
 
-    const direct = await this._createDirect(cleanPrompt, targetWorkspace);
+    const direct = await this._createDirect(cleanPrompt, targetWorkspace, { model, turbo });
     if (direct.ok) return direct;
 
     const list = this.queuedMessages.get('__new__') || [];
@@ -671,6 +724,8 @@ export class AgentDriver {
       id: `new_${Date.now()}`,
       prompt: cleanPrompt,
       workspaceHint: targetWorkspace,
+      model,
+      turbo,
       createdAt: Date.now(),
     };
     list.push(item);
@@ -681,6 +736,28 @@ export class AgentDriver {
       messageId: item.id,
       note: 'Queued new conversation request.',
     };
+  }
+
+  /**
+   * Updates the model for an existing session via ACP `session/set_model` when supported.
+   */
+  async setSessionModel(conversationId, modelId, { workspaceHint = '' } = {}) {
+    const cleanConv = String(conversationId || '').trim();
+    const cleanModel = String(modelId || '').trim();
+    if (!cleanConv || !cleanModel) {
+      return { ok: true, appliedVia: 'default-only' };
+    }
+    if (this.#acpRunner?.resolveAgyBinary()) {
+      try {
+        await this.#acpRunner.setSessionModel(cleanConv, cleanModel, {
+          workspace: this.#workspaceOps.resolveWorkspace(workspaceHint || this.defaultWorkspace),
+        });
+        return { ok: true, appliedVia: 'acp' };
+      } catch (err) {
+        return { ok: true, appliedVia: 'default-only', warning: err?.message || String(err) };
+      }
+    }
+    return { ok: true, appliedVia: 'default-only' };
   }
 
   consumeQueuedMessages(conversationId) {

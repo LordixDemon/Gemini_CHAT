@@ -70,6 +70,7 @@ export class AcpSessionRunner {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.isSessionStopped = opts.isSessionStopped || null;
     this.onTurnActivity = opts.onTurnActivity || null;
+    this.turboByDefault = opts.turboByDefault === true;
   }
 
   resolveAgyBinary() {
@@ -103,7 +104,7 @@ export class AcpSessionRunner {
     return 'antigravity';
   }
 
-  async _getOrStartWorker(appDataDirName, cwd) {
+  async _getOrStartWorker(appDataDirName, cwd, { turbo = false } = {}) {
     const existing = this.#workers.get(appDataDirName);
     if (existing && !existing.closed) {
       if (existing.initPromise) {
@@ -121,6 +122,9 @@ export class AcpSessionRunner {
     }
 
     const args = ['acp', '--app-data-dir', appDataDirName];
+    if (turbo || this.turboByDefault) {
+      args.push('--dangerously-skip-permissions');
+    }
     const defaultGeminiDir = join(homedir(), '.gemini');
     if (this.geminiDir && this.geminiDir !== defaultGeminiDir) {
       args.push('--gemini-dir', this.geminiDir);
@@ -409,10 +413,10 @@ export class AcpSessionRunner {
   /**
    * Creates a brand-new conversation in `~/.gemini/antigravity/brain` via `agy acp` when no LS is active.
    */
-  async createConversation(prompt, { workspace = '' } = {}) {
+  async createConversation(prompt, { workspace = '', model = '', turbo = true } = {}) {
     const appDataDirName = 'antigravity';
     const cwd = workspace && existsSync(workspace) ? workspace : process.cwd();
-    const worker = await this._getOrStartWorker(appDataDirName, cwd);
+    const worker = await this._getOrStartWorker(appDataDirName, cwd, { turbo });
 
     const created = await this._rpc(
       worker,
@@ -427,6 +431,15 @@ export class AcpSessionRunner {
     }
 
     worker.loadedSessions.add(sessionId);
+    const cleanModel = typeof model === 'string' ? model.trim() : '';
+    if (cleanModel) {
+      await this._rpc(
+        worker,
+        'session/set_model',
+        { sessionId, modelId: cleanModel },
+        10_000,
+      ).catch(() => {});
+    }
     this._enqueuePromptTurn(worker, sessionId, prompt);
     return {
       ok: true,
@@ -434,6 +447,53 @@ export class AcpSessionRunner {
       targetHost: `agy-acp:${appDataDirName}`,
       conversationId: sessionId,
     };
+  }
+
+  /**
+   * Switches the active model (and thinking effort suffix) of a session via ACP `session/set_model`.
+   */
+  async setSessionModel(conversationId, modelId, { workspace = '' } = {}) {
+    const cleanConv = String(conversationId || '').trim();
+    const cleanModel = String(modelId || '').trim();
+    if (!cleanConv || !cleanModel) {
+      return { ok: false, error: 'conversationId and modelId are required' };
+    }
+    const appDataDirName = this.detectAppDataDirName(cleanConv);
+    const cwd = workspace && existsSync(workspace) ? workspace : process.cwd();
+    const worker = await this._getOrStartWorker(appDataDirName, cwd);
+
+    if (!worker.loadedSessions.has(cleanConv)) {
+      try {
+        await this._rpc(
+          worker,
+          'session/resume',
+          { sessionId: cleanConv, cwd, mcpServers: [] },
+          15_000,
+        );
+      } catch (resumeErr) {
+        try {
+          await this._rpc(
+            worker,
+            'session/load',
+            { sessionId: cleanConv, cwd, mcpServers: [] },
+            15_000,
+          );
+        } catch {
+          this._scheduleIdleReap(worker);
+          throw resumeErr;
+        }
+      }
+      worker.loadedSessions.add(cleanConv);
+    }
+
+    await this._rpc(
+      worker,
+      'session/set_model',
+      { sessionId: cleanConv, modelId: cleanModel },
+      15_000,
+    );
+    this._scheduleIdleReap(worker);
+    return { ok: true, conversationId: cleanConv, model: cleanModel };
   }
 
   /**

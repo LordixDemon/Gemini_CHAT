@@ -237,6 +237,13 @@ extension _BridgeControllerInbound on BridgeController {
           }
         }
         if (p['approvalMode'] != null) approvalMode = p['approvalMode'].toString();
+        if (p['defaultModel'] != null) selectedModel = p['defaultModel'].toString().trim();
+        if (p['availableModels'] is List) {
+          availableModels = (p['availableModels'] as List)
+              .whereType<Map>()
+              .map((e) => ModelOption.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
         if (p['sessions'] is List) {
           sessions = (p['sessions'] as List)
               .whereType<Map>()
@@ -246,6 +253,20 @@ extension _BridgeControllerInbound on BridgeController {
           loadingSessions = false;
           sessionsFromCache = false;
           _updateWorkingTrackerAndNotify(sessions, notify: false);
+        }
+        final resolvedHostModel = (p['resolvedDefaultModel'] ?? '').toString().trim();
+        if (resolvedHostModel.isNotEmpty) {
+          hostDefaultModel = resolvedHostModel;
+        } else if (hostDefaultModel.isEmpty) {
+          hostDefaultModel = sessions
+              .map((s) => s.model.trim())
+              .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+        }
+        if (activeConversationId != null && activeSessionModel.isEmpty) {
+          activeSessionModel = sessions
+              .where((s) => s.id == activeConversationId)
+              .map((s) => s.model.trim())
+              .firstWhere((m) => m.isNotEmpty, orElse: () => '');
         }
         if (lastError != null &&
             (lastError!.contains('WebSocket') || lastError!.contains('подключ'))) {
@@ -300,6 +321,20 @@ extension _BridgeControllerInbound on BridgeController {
               .toList();
           loadingSessions = false;
           sessionsFromCache = false;
+          if (hostDefaultModel.isEmpty) {
+            hostDefaultModel = sessions
+                .map((s) => s.model.trim())
+                .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+          }
+          if (activeConversationId != null) {
+            final matched = sessions
+                .where((s) => s.id == activeConversationId)
+                .map((s) => s.model.trim())
+                .firstWhere((m) => m.isNotEmpty, orElse: () => '');
+            if (matched.isNotEmpty) {
+              activeSessionModel = matched;
+            }
+          }
           if (lastError != null &&
               (lastError!.contains('WebSocket') || lastError!.contains('подключ'))) {
             lastError = null;
@@ -351,6 +386,9 @@ extension _BridgeControllerInbound on BridgeController {
               : null;
           if (summary != null) {
             activeConversationId = summary.id;
+            if (summary.model.trim().isNotEmpty) {
+              activeSessionModel = summary.model.trim();
+            }
             _upsertSessionSummary(summary);
             _updateSingleWorkingTrackerAndNotify(summary);
           }
@@ -390,6 +428,9 @@ extension _BridgeControllerInbound on BridgeController {
         final deltaConvId = p['conversationId']?.toString();
         if (p['summary'] is Map) {
           final summary = SessionSummary.fromJson(Map<String, dynamic>.from(p['summary'] as Map));
+          if (summary.id == activeConversationId && summary.model.trim().isNotEmpty) {
+            activeSessionModel = summary.model.trim();
+          }
           _upsertSessionSummary(summary);
           _updateSingleWorkingTrackerAndNotify(summary);
         }
@@ -476,7 +517,14 @@ extension _BridgeControllerInbound on BridgeController {
           _emitChange();
         }
         if (newId != null && newId.isNotEmpty && activeConversationId == null) {
+          final carriedOptimistic = activeSteps.where((s) => s.isOptimistic).toList();
+          final carriedBaseline = Map<int, int>.from(_optimisticBaselineSeq);
           openSession(newId);
+          if (carriedOptimistic.isNotEmpty) {
+            _optimisticBaselineSeq.addAll(carriedBaseline);
+            activeSteps = carriedOptimistic;
+            _emitChange();
+          }
         }
         break;
 
@@ -568,10 +616,31 @@ extension _BridgeControllerInbound on BridgeController {
         break;
 
       case 'settings.updated':
+        var settingsChanged = false;
         if (p['approvalMode'] != null) {
           approvalMode = p['approvalMode'].toString();
+          settingsChanged = true;
+        }
+        if (p['defaultModel'] != null) {
+          selectedModel = p['defaultModel'].toString().trim();
+          settingsChanged = true;
+        }
+        if (settingsChanged) {
           _emitChange();
         }
+        break;
+
+      case 'models.list.result':
+        if (p['models'] is List) {
+          availableModels = (p['models'] as List)
+              .whereType<Map>()
+              .map((e) => ModelOption.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        if (p['defaultModel'] != null) {
+          selectedModel = p['defaultModel'].toString().trim();
+        }
+        _emitChange();
         break;
 
       case 'workspace.status.result':

@@ -14,7 +14,63 @@ export const DEFAULT_BRIDGE_PORT = 7443;
  * - `ask-mobile`: Forward sensitive tools (`run_command`, `write_file`, `edit_file`) to connected mobile devices for Approve/Deny. Falls back to `"ask"` if no mobile device is online or on timeout.
  * - `auto-safe`: Auto-approve read-only / safe commands (`git status`, `git diff`, `npm test`, `flutter analyze`), ask mobile for mutating commands.
  */
-export const APPROVAL_MODES = ['observe', 'ask-mobile', 'auto-safe'];
+export const APPROVAL_MODES = ['observe', 'ask-mobile', 'auto-safe', 'turbo'];
+
+export const DEFAULT_MODEL_TIERS = [
+  { id: '', label: 'Авто (по умолчанию)', group: 'Режимы' },
+  { id: 'pro', label: 'Pro (мощная)', group: 'Режимы' },
+  { id: 'flash', label: 'Flash (быстрая)', group: 'Режимы' },
+  { id: 'flash_lite', label: 'Flash Lite (лёгкая)', group: 'Режимы' },
+];
+
+function inferModelGroup(id = '', label = '') {
+  const s = `${id} ${label}`.toLowerCase();
+  if (s.includes('orchestrator')) return 'Orchestrator';
+  if (s.includes('neon')) return 'Gemini 4 Neon';
+  if (s.includes('hydrogen')) return 'Gemini 4 Hydrogen';
+  if (s.includes('carbon')) return 'Gemini 4 Carbon';
+  if (s.includes('argon')) return 'Gemini 4 Argon';
+  if (s.includes('3.8') || s.includes('flash')) return 'Gemini 3.8 Flash';
+  if (s.includes('opus')) return 'Claude Opus';
+  if (s.includes('sonnet')) return 'Claude Sonnet';
+  if (s.includes('gpt-oss')) return 'GPT-OSS';
+  return 'Другие';
+}
+
+/**
+ * Parses `agy models` stdout lines (`<id>\t<label>`) into grouped model descriptors.
+ * @param {string} [stdout]
+ * @returns {Array<{ id: string, label: string, group: string }>}
+ */
+export function parseAgyModelsOutput(stdout = '') {
+  const seen = new Set();
+  const out = [];
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^fetching\b/i.test(line)) continue;
+    const tabIdx = line.indexOf('\t');
+    let id = '';
+    let label = '';
+    if (tabIdx !== -1) {
+      id = line.slice(0, tabIdx).trim();
+      label = line.slice(tabIdx + 1).trim();
+    } else {
+      const m = /^(\S+)\s{2,}(.+)$/.exec(line);
+      if (m) {
+        id = m[1].trim();
+        label = m[2].trim();
+      }
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      label: label || id,
+      group: inferModelGroup(id, label),
+    });
+  }
+  return out;
+}
 
 export const SAFE_COMMAND_PATTERNS = [
   /^\s*git\s+(status|diff|log|branch|show)\b/i,

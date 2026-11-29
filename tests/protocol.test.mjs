@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   APPROVAL_MODES,
   DEFAULT_BRIDGE_PORT,
+  DEFAULT_MODEL_TIERS,
   PROTOCOL_VERSION,
   buildPairingUrl,
   cleanArgsObject,
@@ -11,6 +12,7 @@ import {
   extractRemoteSystemPrompt,
   extractUserPrompt,
   isSafeCommand,
+  parseAgyModelsOutput,
   parseEnvelope,
   parsePairingInput,
   summarizeToolCall,
@@ -25,7 +27,8 @@ import {
 test('Protocol constants expose ARP v1 defaults and approval modes', () => {
   assert.equal(PROTOCOL_VERSION, 'arp.v1');
   assert.equal(DEFAULT_BRIDGE_PORT, 7443);
-  assert.deepEqual(APPROVAL_MODES, ['observe', 'ask-mobile', 'auto-safe']);
+  assert.deepEqual(APPROVAL_MODES, ['observe', 'ask-mobile', 'auto-safe', 'turbo']);
+  assert.ok(DEFAULT_MODEL_TIERS.some((m) => m.id === 'pro'));
 });
 
 test('isSafeCommand allows read-only diagnostics and blocks shell chaining/newlines/subshells', () => {
@@ -291,4 +294,25 @@ test('QR encoder generates ISO 18004 matrix, crisp high-contrast SVG, and Unicod
 
   const term = renderQrTerminal('http://192.168.1.7:7443/pair?t=abc');
   assert.ok(term.split('\n').length >= 10);
+});
+
+test('parseAgyModelsOutput parses grouped model descriptors from agy CLI output', () => {
+  const sample = [
+    'Fetching available models...',
+    'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+    'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
+    'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)',
+    'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+    'gemini-4-neon-xhigh\tDuplicate Ignored',
+  ].join('\n');
+  const parsed = parseAgyModelsOutput(sample);
+  assert.equal(parsed.length, 4);
+  assert.deepEqual(parsed[0], {
+    id: 'gemini-4-neon-xhigh',
+    label: 'Gemini 4 Neon (XHigh)',
+    group: 'Gemini 4 Neon',
+  });
+  assert.equal(parsed[1].group, 'Gemini 4 Hydrogen');
+  assert.equal(parsed[2].group, 'Claude Sonnet');
+  assert.equal(parsed[3].group, 'Orchestrator');
 });

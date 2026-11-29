@@ -1453,5 +1453,150 @@ void main() {
 
     ctrl.dispose();
   });
+
+  test('model management & new Turbo chat preserve optimistic prompt across session transition', () async {
+    SharedPreferences.setMockInitialValues({});
+    late FakeRpcSocketTransport sock;
+    final ctrl = BridgeController(
+      httpClient: MockClient((_) async => http.Response('{"ok":true}', 200)),
+      socketFactory: (uri) => sock = FakeRpcSocketTransport(uri),
+    );
+    await ctrl.init();
+    await ctrl.connectToMachine(
+      const SavedMachine(
+        machineId: 'mach_model',
+        machineName: 'Mac',
+        lanUrl: 'http://192.168.1.7:7443',
+        cloudflareUrl: '',
+        sessionId: 'mach_model',
+        deviceToken: 'tok_model',
+        lastConnectedAtMs: 1000,
+      ),
+    );
+
+    sock.emitServer('server.hello', {
+      'approvalMode': 'turbo',
+      'defaultModel': 'gemini-4-neon-xhigh',
+      'availableModels': [
+        {'id': '', 'label': 'Авто (по умолчанию)', 'group': 'Режимы'},
+        {'id': 'gemini-4-neon-xhigh', 'label': 'Gemini 4 Neon (XHigh)', 'group': 'Gemini 4 Neon'},
+        {'id': 'claude-sonnet-5-5-high', 'label': 'Claude Sonnet 5.5 (High)', 'group': 'Claude Sonnet'},
+      ],
+      'sessions': [
+        {
+          'id': 'conv_m1',
+          'title': 'Model Chat',
+          'status': 'idle',
+          'stepCount': 2,
+          'model': 'gemini-4-hydrogen-high',
+        },
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.approvalMode, 'turbo');
+    expect(ctrl.selectedModel, 'gemini-4-neon-xhigh');
+    expect(ctrl.selectedModelLabel, 'Gemini 4 Neon (XHigh)');
+    expect(ctrl.availableModels.length, 3);
+    expect(ctrl.sessions.first.model, 'gemini-4-hydrogen-high');
+
+    // Switching model emits settings.set with defaultModel
+    ctrl.setDefaultModel('claude-sonnet-5-5-high');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final setRpc = sock.sentEnvelopes.lastWhere((e) => e['type'] == 'settings.set');
+    expect(setRpc['payload']['defaultModel'], 'claude-sonnet-5-5-high');
+
+    // Starting a new chat sends `chat.new` with `turbo: true` and `model` and creates an immediate optimistic step
+    ctrl.prepareNewSession();
+    expect(ctrl.newChatTurbo, isTrue);
+    ctrl.sendPrompt('Создай новый модуль');
+    expect(ctrl.activeSteps.length, 1);
+    expect(ctrl.activeSteps.first.isOptimistic, isTrue);
+
+    final newRpc = sock.sentEnvelopes.lastWhere((e) => e['type'] == 'chat.new');
+    final newReqId = newRpc['reqId'] as String;
+    expect(newRpc['payload']['turbo'], isTrue);
+    expect(newRpc['payload']['model'], 'claude-sonnet-5-5-high');
+
+    // When `chat.send.result` returns new conversationId, optimistic step stays visible while loading detail
+    sock.emitServer('chat.send.result', {'conversationId': 'conv_new_99', 'ok': true}, reqId: newReqId);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.activeConversationId, 'conv_new_99');
+    expect(ctrl.activeSteps.length, 1);
+    expect(ctrl.activeSteps.first.isOptimistic, isTrue);
+
+    ctrl.dispose();
+  });
+
+  test('ModelFamily grouping, Thinking Level resolution, and setSessionModel RPC', () async {
+    final families = groupModelsIntoFamilies(const [
+      ModelOption(id: '', label: 'Авто (по умолчанию)', group: 'Режимы'),
+      ModelOption(id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', group: 'Gemini 4 Neon'),
+      ModelOption(id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', group: 'Gemini 4 Neon'),
+      ModelOption(id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', group: 'Gemini 4 Neon'),
+      ModelOption(id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)', group: 'GPT-OSS'),
+    ]);
+    expect(families.length, 3);
+    final neon = families[1];
+    expect(neon.displayName, 'Gemini 4 Neon');
+    expect(neon.effortSummary, 'Low–Extra');
+    expect(resolveFamilyModelId(neon, 'xhigh'), 'gemini-4-neon-xhigh');
+    expect(resolveFamilyModelId(neon, 'medium'), 'gemini-4-neon-low');
+    expect(resolveFamilyModelId(families[2], 'xhigh'), 'gpt-oss-120b-medium');
+
+    SharedPreferences.setMockInitialValues({});
+    late FakeRpcSocketTransport sock;
+    final ctrl = BridgeController(
+      httpClient: MockClient((_) async => http.Response('{"ok":true}', 200)),
+      socketFactory: (uri) => sock = FakeRpcSocketTransport(uri),
+    );
+    await ctrl.init();
+    await ctrl.connectToMachine(
+      const SavedMachine(
+        machineId: 'mach_set_m',
+        machineName: 'Mac',
+        lanUrl: 'http://192.168.1.7:7443',
+        cloudflareUrl: '',
+        sessionId: 'mach_set_m',
+        deviceToken: 'tok_set_m',
+        lastConnectedAtMs: 1000,
+      ),
+    );
+    sock.emitServer('server.hello', {
+      'sessions': [
+        {'id': 'conv_s1', 'title': 'Chat 1', 'status': 'idle', 'stepCount': 2, 'model': 'gemini-4-neon-high'},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    ctrl.openSession('conv_s1');
+    ctrl.setSessionModel('gemini-4-neon-xhigh', conversationId: 'conv_s1');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(ctrl.sessions.first.model, 'gemini-4-neon-xhigh');
+    expect(ctrl.formatModelBaseName('gemini-4-neon-xhigh'), 'Gemini 4 Neon');
+    expect(ctrl.formatModelEffortLabel('gemini-4-neon-xhigh'), 'Extra');
+    final setSessRpc = sock.sentEnvelopes.lastWhere((e) => e['type'] == 'session.set_model');
+    expect(setSessRpc['payload']['conversationId'], 'conv_s1');
+    expect(setSessRpc['payload']['model'], 'gemini-4-neon-xhigh');
+
+    // Tiered IDs strip `-tiered` cleanly and resolvedDefaultModel feeds New Chat
+    final tieredSplit = splitModelIdAndEffort('gemini-4-hydrogen-tiered-high');
+    expect(tieredSplit.baseId, 'gemini-4-hydrogen');
+    expect(tieredSplit.effort, 'high');
+
+    sock.emitServer('server.hello', {
+      'defaultModel': '',
+      'resolvedDefaultModel': 'gemini-4-neon-xhigh',
+      'sessions': [
+        {'id': 'conv_s2', 'title': 'Chat 2', 'status': 'idle', 'stepCount': 2, 'model': 'gemini-4-hydrogen-high'},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    ctrl.prepareNewSession();
+    expect(ctrl.effectiveActiveModel, 'gemini-4-neon-xhigh');
+    ctrl.openSession('conv_s2');
+    expect(ctrl.effectiveActiveModel, 'gemini-4-hydrogen-high');
+
+    ctrl.dispose();
+  });
 }
 

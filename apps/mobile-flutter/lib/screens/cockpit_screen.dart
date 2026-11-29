@@ -9,6 +9,7 @@ import '../widgets/connected_devices_sheet.dart';
 import '../widgets/git_diff_view.dart';
 import '../widgets/interactive_question_card.dart';
 import '../widgets/markdown_view.dart';
+import '../widgets/model_picker_sheet.dart';
 import '../widgets/sessions_view.dart';
 import '../widgets/terminal_view.dart';
 
@@ -69,8 +70,10 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   (String, IconData, Color) _modeMeta(String mode) {
     switch (mode) {
+      case 'turbo':
+        return ('Турбо', Icons.bolt_rounded, TelemetryColors.live);
       case 'auto-safe':
-        return ('Авто-безоп.', Icons.verified_user_outlined, TelemetryColors.live);
+        return ('Авто-безоп.', Icons.verified_user_outlined, TelemetryColors.cyan);
       case 'observe':
         return ('Наблюдение', Icons.visibility_outlined, TelemetryColors.textSecondary);
       default:
@@ -127,6 +130,13 @@ class _CockpitScreenState extends State<CockpitScreen> {
                 const SizedBox(height: 16),
                 for (final opt in const [
                   (
+                    'turbo',
+                    'Турбо (авто)',
+                    'Команды и правки выполняются автоматически без подтверждений (вопросы агента приходят на телефон)',
+                    Icons.bolt_rounded,
+                    TelemetryColors.live,
+                  ),
+                  (
                     'ask-mobile',
                     'Спросить телефон',
                     'Каждая команда и запись файла запрашивает разрешение на телефоне',
@@ -138,7 +148,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                     'Авто-безопасный',
                     'Безопасные чтения и тесты выполняются сразу, запись — через телефон',
                     Icons.verified_user_outlined,
-                    TelemetryColors.live,
+                    TelemetryColors.cyan,
                   ),
                   (
                     'observe',
@@ -370,6 +380,27 @@ class _CockpitScreenState extends State<CockpitScreen> {
                     onChanged: (v) {
                       HapticFeedback.selectionClick();
                       ctrl.setNotificationsEnabled(v);
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.auto_awesome_outlined,
+                      color: TelemetryColors.accentBright,
+                    ),
+                    title: const Text('Модель по умолчанию', style: TextStyle(fontSize: 14.5)),
+                    subtitle: Text(
+                      ctrl.selectedModelLabel,
+                      style: const TextStyle(fontSize: 12, color: TelemetryColors.textSecondary),
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded, color: TelemetryColors.textDim),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      showModelPickerSheet(
+                        context,
+                        ctrl,
+                        onStartNewChatWithModel: _startNewSession,
+                      );
                     },
                   ),
                 ],
@@ -629,6 +660,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       ctrl.requestFileDiff(path);
                       setState(() => _tabIndex = 2);
                     },
+                    onStartNewSession: _startNewSession,
                     isActiveTab: _tabIndex == 1,
                   ),
                 ),

@@ -90,6 +90,7 @@ export class AuthManager {
       devices: {},
       settings: {
         approvalMode: 'ask-mobile',
+        defaultModel: '',
         preferredLanIp: '',
         cloudflareMode: 'disabled', // 'disabled' | 'edge-worker' | 'cloudflared'
         cloudflareEdgeUrl: '',

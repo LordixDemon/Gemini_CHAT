@@ -7,6 +7,7 @@ import '../widgets/approval_gate_card.dart';
 import '../widgets/chat_view.dart';
 import '../widgets/connected_devices_sheet.dart';
 import '../widgets/git_diff_view.dart';
+import '../widgets/interactive_question_card.dart';
 import '../widgets/markdown_view.dart';
 import '../widgets/sessions_view.dart';
 import '../widgets/terminal_view.dart';
@@ -646,21 +647,45 @@ class _CockpitScreenState extends State<CockpitScreen> {
             ListenableBuilder(
               listenable: ctrl,
               builder: (context, _) {
-                if (ctrl.pendingApprovals.isEmpty) {
+                if (ctrl.pendingApprovals.isEmpty && ctrl.pendingQuestions.isEmpty) {
                   return const SizedBox.shrink();
                 }
+                final activeQ = ctrl.pendingQuestions.isEmpty
+                    ? null
+                    : ctrl.pendingQuestions.firstWhere(
+                        (q) => q.conversationId == ctrl.activeConversationId,
+                        orElse: () => ctrl.pendingQuestions.first,
+                      );
                 return Positioned(
                   left: 12,
                   right: 12,
                   bottom: 12,
-                  child: ApprovalGateCard(
-                    request: ctrl.pendingApprovals.first,
-                    queue: ctrl.pendingApprovals,
-                    pendingTotal: ctrl.pendingApprovals.length,
-                    onDecide: (decision) =>
-                        ctrl.decideApproval(ctrl.pendingApprovals.first.id, decision),
-                    onDecideItem: ctrl.decideApproval,
-                    onDecideAll: ctrl.decideAllApprovals,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (activeQ != null)
+                        PendingQuestionOverlayCard(
+                          question: activeQ,
+                          pendingTotal: ctrl.pendingQuestions.length,
+                          fontScale: ctrl.chatFontScale,
+                          onSubmit: (responses) =>
+                              ctrl.answerPendingQuestion(activeQ.id, responses),
+                          onForwardDesktop: () =>
+                              ctrl.forwardQuestionToDesktop(activeQ.id),
+                        ),
+                      if (activeQ != null && ctrl.pendingApprovals.isNotEmpty)
+                        const SizedBox(height: 10),
+                      if (ctrl.pendingApprovals.isNotEmpty)
+                        ApprovalGateCard(
+                          request: ctrl.pendingApprovals.first,
+                          queue: ctrl.pendingApprovals,
+                          pendingTotal: ctrl.pendingApprovals.length,
+                          onDecide: (decision) =>
+                              ctrl.decideApproval(ctrl.pendingApprovals.first.id, decision),
+                          onDecideItem: ctrl.decideApproval,
+                          onDecideAll: ctrl.decideAllApprovals,
+                        ),
+                    ],
                   ),
                 );
               },
@@ -673,7 +698,8 @@ class _CockpitScreenState extends State<CockpitScreen> {
             selectedIndex: _tabIndex,
             workingCount: ctrl.sessions.where((s) => s.status == 'working').length,
             gitCount: ctrl.gitFiles.length,
-            hasPendingApproval: ctrl.pendingApprovals.isNotEmpty,
+            hasPendingApproval:
+                ctrl.pendingApprovals.isNotEmpty || ctrl.pendingQuestions.isNotEmpty,
             onSelect: (idx) {
               HapticFeedback.selectionClick();
               if (idx == 1 &&

@@ -22,6 +22,8 @@ import {
   cleanArgsObject,
   extractRemoteSystemPrompt,
   extractUserPrompt,
+  parseAskQuestionAnswers,
+  parseAskQuestionArgs,
   summarizeToolCall,
 } from '@agy-remote/protocol';
 
@@ -43,12 +45,53 @@ const WORKSPACE_ROOT_MARKERS = [
 const ACTIVE_WS_RE = /Active Workspaces:\s*\r?\n-\s*([^\r\n]+)/;
 
 function normalizePromptForDedup(text) {
-  return String(text || '').replace(/\r\n/g, '\n').trim();
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n')
+    .trim();
 }
 
 function findPrevVisibleStep(steps) {
   for (let k = steps.length - 1; k >= 0; k--) {
     if (steps[k].role !== 'tool_result') return steps[k];
+  }
+  return null;
+}
+
+/**
+ * Checks whether an incoming Antigravity prompt duplicates a recently recorded mobile prompt
+ * even when an intermediate tool-call / planner step appeared between `SYSTEM_MESSAGE` and its
+ * `SYSTEM_SDK` echo. Matches 1-to-1 using `_dedupConsumed`.
+ */
+function findRecentMobileMirrorStep(steps, normalizedPrompt, curTs, { isSystemSdk = false } = {}) {
+  const prevVisible = findPrevVisibleStep(steps);
+  if (
+    prevVisible &&
+    prevVisible.role === 'user' &&
+    !prevVisible._dedupConsumed &&
+    (prevVisible.source === 'mobile' || isSystemSdk) &&
+    normalizePromptForDedup(prevVisible.content) === normalizedPrompt &&
+    Math.abs(curTs - (Date.parse(prevVisible.createdAt || '') || 0)) <= 120_000
+  ) {
+    return prevVisible;
+  }
+
+  if (!isSystemSdk) return null;
+
+  for (let k = steps.length - 1; k >= 0; k--) {
+    const step = steps[k];
+    if (step.role !== 'user') continue;
+    const stepTs = Date.parse(step.createdAt || '') || 0;
+    if (Math.abs(curTs - stepTs) > 120_000) break;
+    if (
+      !step._dedupConsumed &&
+      step.source === 'mobile' &&
+      normalizePromptForDedup(step.content) === normalizedPrompt
+    ) {
+      return step;
+    }
   }
   return null;
 }
@@ -63,6 +106,14 @@ function isStepTruncated(obj) {
   }
   if (typeof obj.thinking === 'string' && obj.thinking.includes('<truncated ')) {
     return true;
+  }
+  if (Array.isArray(obj.tool_calls)) {
+    for (const tc of obj.tool_calls) {
+      if (tc?.name === 'ask_question') {
+        const rawArgs = tc.args ? JSON.stringify(tc.args) : '';
+        if (rawArgs.includes('<truncated ')) return true;
+      }
+    }
   }
   return false;
 }
@@ -256,6 +307,7 @@ export class BrainWatcher extends EventEmitter {
             listChanged = true;
             continue;
           }
+          let agedOut = false;
           if (!prev.isSubagent && prev.summary.status === 'working') {
             const latestMtimeMs = Math.max(st.mtimeMs, fullMtimeMs || 0);
             const isStopped = this._stoppedSessions.has(convId);
@@ -267,20 +319,40 @@ export class BrainWatcher extends EventEmitter {
                 lastActivity: isStopped ? 'Stopped' : prev.summary.lastActivity,
               };
               listChanged = true;
-              if (emitEvents) {
-                this.emit('steps_delta', {
-                  conversationId: convId,
-                  summary: prev.summary,
-                  artifacts: prev.artifacts,
-                  steps: [],
-                });
-              }
+              agedOut = true;
             }
+          }
+          if (emitEvents && !prev.isSubagent && (prev.pendingDeltaEmit || agedOut)) {
+            const vLen = prev.visibleSteps.length;
+            const baseCount = prev.lastEmittedVisibleCount ?? vLen;
+            let deltaSteps = [];
+            if (prev.pendingDeltaEmit) {
+              let startSlice =
+                vLen > 0 ? Math.max(0, Math.min(baseCount - 1, vLen - 1)) : 0;
+              if (
+                prev.pendingUpdatedQuestionVisibleIdx !== null &&
+                prev.pendingUpdatedQuestionVisibleIdx !== undefined
+              ) {
+                startSlice = Math.min(startSlice, prev.pendingUpdatedQuestionVisibleIdx);
+              }
+              deltaSteps = prev.visibleSteps.slice(startSlice);
+            }
+            prev.pendingDeltaEmit = false;
+            prev.pendingUpdatedQuestionVisibleIdx = null;
+            prev.lastEmittedVisibleCount = vLen;
+            this.emit('steps_delta', {
+              conversationId: convId,
+              summary: prev.summary,
+              artifacts: prev.artifacts,
+              steps: deltaSteps,
+            });
           }
           continue;
         }
 
-        const prevVisibleCount = prev ? prev.visibleSteps.length : 0;
+        const baseEmittedCount = prev
+          ? (prev.lastEmittedVisibleCount ?? prev.visibleSteps.length)
+          : 0;
         const parsed = this._parseConversation(
           convId,
           convDir,
@@ -292,22 +364,50 @@ export class BrainWatcher extends EventEmitter {
         );
         if (!parsed) continue;
 
-        this._cache.set(convId, parsed);
-        if (!parsed.isSubagent || (prev && !prev.isSubagent)) {
-          listChanged = true;
-        }
+        const mergedQuestionIdx = (() => {
+          const prevQ = prev?.pendingUpdatedQuestionVisibleIdx ?? null;
+          const nextQ = parsed.updatedQuestionVisibleIdx ?? null;
+          if (prevQ === null || prevQ === undefined) return nextQ;
+          if (nextQ === null || nextQ === undefined) return prevQ;
+          return Math.min(prevQ, nextQ);
+        })();
 
+        const vLen = parsed.visibleSteps.length;
         if (emitEvents && prev && !parsed.isSubagent) {
-          const vLen = parsed.visibleSteps.length;
-          const startSlice =
-            vLen > 0 ? Math.max(0, Math.min(prevVisibleCount - 1, vLen - 1)) : 0;
+          let startSlice =
+            vLen > 0 ? Math.max(0, Math.min(baseEmittedCount - 1, vLen - 1)) : 0;
+          if (mergedQuestionIdx !== null && mergedQuestionIdx !== undefined) {
+            startSlice = Math.min(startSlice, mergedQuestionIdx);
+          }
           const deltaSteps = parsed.visibleSteps.slice(startSlice);
+          parsed.lastEmittedVisibleCount = vLen;
+          parsed.pendingDeltaEmit = false;
+          parsed.pendingUpdatedQuestionVisibleIdx = null;
+          this._cache.set(convId, parsed);
+          if (!parsed.isSubagent || (prev && !prev.isSubagent)) {
+            listChanged = true;
+          }
           this.emit('steps_delta', {
             conversationId: convId,
             summary: parsed.summary,
             artifacts: parsed.artifacts,
             steps: deltaSteps,
           });
+        } else {
+          parsed.lastEmittedVisibleCount = prev ? baseEmittedCount : vLen;
+          parsed.pendingUpdatedQuestionVisibleIdx = prev ? mergedQuestionIdx : null;
+          parsed.pendingDeltaEmit = Boolean(
+            prev &&
+              !parsed.isSubagent &&
+              (prev.pendingDeltaEmit ||
+                vLen > baseEmittedCount ||
+                mergedQuestionIdx !== null ||
+                parsed.steps.length > prev.steps.length),
+          );
+          this._cache.set(convId, parsed);
+          if (!parsed.isSubagent || (prev && !prev.isSubagent)) {
+            listChanged = true;
+          }
         }
       }
     }
@@ -618,6 +718,8 @@ export class BrainWatcher extends EventEmitter {
     let workspaceHint = continuing ? prev.workspaceHint : '';
     let lastActivity = continuing ? prev.lastActivity : '';
     let pendingSubagentOutputScan = continuing ? prev.pendingSubagentOutputScan : false;
+    let pendingQuestionSeq = continuing ? (prev.pendingQuestionSeq ?? null) : null;
+    let updatedQuestionVisibleIdx = null;
 
     const firstObj = entries[0]?.obj;
     const isUserRoot = continuing
@@ -649,6 +751,39 @@ export class BrainWatcher extends EventEmitter {
       }
     };
 
+    const resolvePendingQuestion = (answers = []) => {
+      if (pendingQuestionSeq === null) return;
+      const targetStep = steps[pendingQuestionSeq];
+      if (!targetStep || !Array.isArray(targetStep.toolCalls)) {
+        pendingQuestionSeq = null;
+        return;
+      }
+      const resolvedAnswers = Array.isArray(answers)
+        ? answers.filter((a) => typeof a === 'string')
+        : [];
+      const nextToolCalls = targetStep.toolCalls.map((tc) => {
+        if (!tc?.questionPrompt) return tc;
+        return {
+          ...tc,
+          questionPrompt: {
+            ...tc.questionPrompt,
+            answered: true,
+            answers:
+              resolvedAnswers.length > 0 ? resolvedAnswers : (tc.questionPrompt.answers || []),
+          },
+        };
+      });
+      const clonedStep = { ...targetStep, toolCalls: nextToolCalls };
+      steps[pendingQuestionSeq] = clonedStep;
+      const vIdx = visibleSteps.findIndex((s) => s.seq === clonedStep.seq);
+      if (vIdx !== -1) {
+        visibleSteps[vIdx] = clonedStep;
+        updatedQuestionVisibleIdx =
+          updatedQuestionVisibleIdx === null ? vIdx : Math.min(updatedQuestionVisibleIdx, vIdx);
+      }
+      pendingQuestionSeq = null;
+    };
+
     for (const { obj } of entries) {
       const type = obj.type || 'GENERIC';
       const seq = steps.length;
@@ -656,6 +791,7 @@ export class BrainWatcher extends EventEmitter {
       const createdAt = obj.created_at || new Date(st.mtimeMs).toISOString();
 
       if (type === 'USER_INPUT' && !String(obj.content || '').includes('[Message] timestamp=')) {
+        resolvePendingQuestion([]);
         if (!workspaceHint && typeof obj.content === 'string') {
           const wsMatch = ACTIVE_WS_RE.exec(obj.content);
           if (wsMatch?.[1]) {
@@ -666,17 +802,13 @@ export class BrainWatcher extends EventEmitter {
         if (!title && cleanPrompt) {
           title = cleanPrompt.split('\n')[0].slice(0, 90);
         }
-        const prevVisible = findPrevVisibleStep(steps);
         const curTs = Date.parse(createdAt) || 0;
-        const prevTs = prevVisible ? Date.parse(prevVisible.createdAt || '') || 0 : 0;
-        const isMirroredMobilePrompt = Boolean(
-          prevVisible &&
-            prevVisible.role === 'user' &&
-            (prevVisible.source === 'mobile' || obj.source === 'SYSTEM_SDK') &&
-            normalizePromptForDedup(prevVisible.content) === normalizePromptForDedup(cleanPrompt) &&
-            Math.abs(curTs - prevTs) <= 120_000,
-        );
-        if (isMirroredMobilePrompt) {
+        const normalizedPrompt = normalizePromptForDedup(cleanPrompt);
+        const mirroredStep = findRecentMobileMirrorStep(steps, normalizedPrompt, curTs, {
+          isSystemSdk: obj.source === 'SYSTEM_SDK',
+        });
+        if (mirroredStep) {
+          mirroredStep._dedupConsumed = true;
           pushStep({
             seq,
             stepIndex,
@@ -705,19 +837,17 @@ export class BrainWatcher extends EventEmitter {
       } else if (type === 'SYSTEM_MESSAGE' || type === 'USER_INPUT') {
         const remotePrompt = extractRemoteSystemPrompt(obj.content || '');
         if (remotePrompt) {
+          resolvePendingQuestion([]);
           if (!title) {
             title = remotePrompt.split('\n')[0].slice(0, 90);
           }
-          const prevVisible = findPrevVisibleStep(steps);
           const curTs = Date.parse(createdAt) || 0;
-          const prevTs = prevVisible ? Date.parse(prevVisible.createdAt || '') || 0 : 0;
-          const isDuplicateOfPrevUser = Boolean(
-            prevVisible &&
-              prevVisible.role === 'user' &&
-              normalizePromptForDedup(prevVisible.content) === normalizePromptForDedup(remotePrompt) &&
-              Math.abs(curTs - prevTs) <= 120_000,
-          );
-          if (isDuplicateOfPrevUser) {
+          const normalizedRemote = normalizePromptForDedup(remotePrompt);
+          const duplicateStep = findRecentMobileMirrorStep(steps, normalizedRemote, curTs, {
+            isSystemSdk: true,
+          });
+          if (duplicateStep) {
+            duplicateStep._dedupConsumed = true;
             pushStep({
               seq,
               stepIndex,
@@ -753,8 +883,10 @@ export class BrainWatcher extends EventEmitter {
           });
         }
       } else if (type === 'PLANNER_RESPONSE') {
+        resolvePendingQuestion([]);
         const rawTools = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
         pendingSubagentOutputScan = false;
+        let hasQuestionPrompt = false;
         const toolCalls = rawTools.map((tc) => {
           const cleanArgs = cleanArgsObject(tc.args);
           if (tc.name === 'invoke_subagent') {
@@ -796,6 +928,19 @@ export class BrainWatcher extends EventEmitter {
             }
           }
 
+          let questionPrompt;
+          if (tc.name === 'ask_question') {
+            const parsedQuestions = parseAskQuestionArgs(cleanArgs);
+            if (parsedQuestions.length > 0) {
+              hasQuestionPrompt = true;
+              questionPrompt = {
+                questions: parsedQuestions,
+                answers: [],
+                answered: false,
+              };
+            }
+          }
+
           const outTc = {
             name: tc.name || 'tool',
             summary: summarizeToolCall(tc),
@@ -803,6 +948,7 @@ export class BrainWatcher extends EventEmitter {
           };
           if (artifactFileName) outTc.artifactFileName = artifactFileName;
           if (artifactSummary) outTc.artifactSummary = artifactSummary;
+          if (questionPrompt) outTc.questionPrompt = questionPrompt;
           return outTc;
         });
 
@@ -827,8 +973,17 @@ export class BrainWatcher extends EventEmitter {
             output: obj.output_tokens || 0,
           },
         });
+        if (hasQuestionPrompt) {
+          pendingQuestionSeq = seq;
+        }
       } else {
         // Tool execution output / system event
+        if (pendingQuestionSeq !== null && typeof obj.content === 'string') {
+          const parsedAnswers = parseAskQuestionAnswers(obj.content);
+          if (parsedAnswers.some((a) => a.trim().length > 0)) {
+            resolvePendingQuestion(parsedAnswers);
+          }
+        }
         if (pendingSubagentOutputScan && typeof obj.content === 'string') {
           for (const re of SUBAGENT_ID_PATTERNS) {
             re.lastIndex = 0;
@@ -868,11 +1023,12 @@ export class BrainWatcher extends EventEmitter {
       }
     }
 
+    const hasPendingQuestion = pendingQuestionSeq !== null;
     let status = 'idle';
     if (lastStep) {
       if (lastStep.status === 'ERROR') {
         status = 'error';
-      } else if (!this._stoppedSessions.has(convId)) {
+      } else if (!this._stoppedSessions.has(convId) && !hasPendingQuestion) {
         const ageMs = Date.now() - latestMtimeMs;
         const endedWithFinalReply =
           lastStep.role === 'assistant' && (!lastStep.toolCalls || lastStep.toolCalls.length === 0);
@@ -905,6 +1061,7 @@ export class BrainWatcher extends EventEmitter {
       updatedAtMs: latestMtimeMs,
       updatedAt: new Date(latestMtimeMs).toISOString(),
       isSubagent,
+      hasPendingQuestion,
     };
 
     return {
@@ -920,6 +1077,8 @@ export class BrainWatcher extends EventEmitter {
       workspaceHint,
       lastActivity,
       pendingSubagentOutputScan,
+      pendingQuestionSeq,
+      updatedQuestionVisibleIdx,
       fullMtimeMs: meta.fullMtimeMs || 0,
       fullSize: meta.fullSize || 0,
       artifactsKey: meta.artifactsKey || '',

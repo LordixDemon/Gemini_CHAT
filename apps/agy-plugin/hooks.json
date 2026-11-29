@@ -25,6 +25,16 @@
             "timeout": 60
           }
         ]
+      },
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/gatekeeper.mjs",
+            "timeout": 180
+          }
+        ]
       }
     ],
     "PostToolUse": [

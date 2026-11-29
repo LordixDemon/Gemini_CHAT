@@ -65,6 +65,7 @@ class TelemetryFormatters {
     if (oneLine.isEmpty || oneLine == 'Idle') return 'Готов к работе';
     if (oneLine == 'Replied') return 'Ответ получен';
     if (oneLine == 'User prompt received') return 'Обработка запроса…';
+    if (oneLine == 'Ask user question') return 'Ждёт ответа на вопросы';
     return oneLine;
   }
 

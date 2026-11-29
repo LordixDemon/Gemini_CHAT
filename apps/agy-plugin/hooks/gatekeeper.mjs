@@ -61,9 +61,16 @@ export async function evaluateGatekeeperPayload(rawStdin, opts = {}) {
 
   const eventName = hookPayload.hookEventName || 'PreToolUse';
   const isPreTool = eventName === 'PreToolUse';
+  const isAskQuestion = isPreTool && hookPayload?.toolCall?.name === 'ask_question';
   const isPostTool = eventName === 'PostToolUse';
   const isStop = eventName === 'Stop';
-  const fallback = isPreTool ? { decision: 'ask' } : isStop ? { decision: 'allow' } : {};
+  const fallback = isAskQuestion
+    ? { decision: 'allow' }
+    : isPreTool
+      ? { decision: 'ask' }
+      : isStop
+        ? { decision: 'allow' }
+        : {};
 
   const runtimeFile =
     opts.runtimeFile ||
@@ -80,7 +87,13 @@ export async function evaluateGatekeeperPayload(rawStdin, opts = {}) {
       return fallback;
     }
 
-    const defaultTimeout = isPreTool ? 54_000 : isPostTool ? 4_000 : 3_000;
+    const defaultTimeout = isAskQuestion
+      ? 170_000
+      : isPreTool
+        ? 54_000
+        : isPostTool
+          ? 4_000
+          : 3_000;
     const timeoutMs = opts.timeoutMs ?? defaultTimeout;
     const fetchFn = opts.fetchImpl || fetch;
     const controller = new AbortController();

@@ -245,3 +245,168 @@ export function summarizeToolCall(tc) {
       return shortFile ? `${tc.name} (${shortFile})` : tc.name;
   }
 }
+
+function _unwrapProtoValue(val, depth = 0) {
+  if (depth > 8 || val === null || val === undefined) return val;
+  if (typeof val === 'string') {
+    let cur = val;
+    for (let i = 0; i < 3; i++) {
+      const s = cur.trim();
+      if (
+        (s.startsWith('[') && s.endsWith(']')) ||
+        (s.startsWith('{') && s.endsWith('}')) ||
+        (s.startsWith('"') && s.endsWith('"'))
+      ) {
+        try {
+          const parsed = JSON.parse(s);
+          if (typeof parsed === 'string') {
+            cur = parsed;
+            continue;
+          }
+          return _unwrapProtoValue(parsed, depth + 1);
+        } catch {
+          break;
+        }
+      }
+      break;
+    }
+    return cur;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => _unwrapProtoValue(item, depth + 1));
+  }
+  if (typeof val === 'object') {
+    if ('listValue' in val && val.listValue && Array.isArray(val.listValue.values)) {
+      return val.listValue.values.map((item) => _unwrapProtoValue(item, depth + 1));
+    }
+    if ('structValue' in val && val.structValue && val.structValue.fields) {
+      return _unwrapProtoValue(val.structValue.fields, depth + 1);
+    }
+    if ('values' in val && Array.isArray(val.values) && Object.keys(val).length === 1) {
+      return val.values.map((item) => _unwrapProtoValue(item, depth + 1));
+    }
+    if ('fields' in val && val.fields && typeof val.fields === 'object' && Object.keys(val).length === 1) {
+      return _unwrapProtoValue(val.fields, depth + 1);
+    }
+    if ('stringValue' in val && typeof val.stringValue === 'string') {
+      return _unwrapProtoValue(val.stringValue, depth + 1);
+    }
+    if ('boolValue' in val) return Boolean(val.boolValue);
+    if ('numberValue' in val) return Number(val.numberValue);
+    if ('nullValue' in val) return null;
+
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = _unwrapProtoValue(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+/**
+ * Parses `ask_question` tool arguments into normalized question items.
+ * Handles direct objects/arrays, JSON/double-JSON encoded strings, PascalCase keys,
+ * and protobuf `Struct` / `Value` / `ListValue` wrappers from `PreToolUse` hooks.
+ * @param {any} cleanArgs
+ * @returns {Array<{ question: string, options: string[], isMultiSelect: boolean }>}
+ */
+export function parseAskQuestionArgs(cleanArgs) {
+  const unwrapped = _unwrapProtoValue(cleanArgs);
+  if (!unwrapped) return [];
+
+  let rawQuestions = unwrapped;
+  if (!Array.isArray(unwrapped) && typeof unwrapped === 'object') {
+    rawQuestions =
+      unwrapped.questions ??
+      unwrapped.Questions ??
+      unwrapped.items ??
+      unwrapped.Items ??
+      unwrapped.prompts ??
+      unwrapped.Prompts ??
+      (unwrapped.question || unwrapped.Question || unwrapped.prompt || unwrapped.Prompt || unwrapped.text || unwrapped.Text
+        ? [unwrapped]
+        : []);
+  }
+  rawQuestions = _unwrapProtoValue(rawQuestions);
+  if (!Array.isArray(rawQuestions)) return [];
+
+  const out = [];
+  for (const rawItem of rawQuestions) {
+    const item = _unwrapProtoValue(rawItem);
+    if (!item || typeof item !== 'object') continue;
+    const question = String(
+      item.question ??
+        item.Question ??
+        item.prompt ??
+        item.Prompt ??
+        item.text ??
+        item.Text ??
+        '',
+    ).trim();
+    if (!question) continue;
+
+    const rawOpts = _unwrapProtoValue(
+      item.options ?? item.Options ?? item.choices ?? item.Choices ?? [],
+    );
+    const options = Array.isArray(rawOpts)
+      ? rawOpts
+          .map((optRaw) => {
+            const opt = _unwrapProtoValue(optRaw);
+            if (opt && typeof opt === 'object') {
+              return String(opt.label ?? opt.text ?? opt.value ?? opt.title ?? '').trim();
+            }
+            return String(opt ?? '').trim();
+          })
+          .filter(Boolean)
+      : [];
+
+    out.push({
+      question,
+      options,
+      isMultiSelect: Boolean(
+        item.is_multi_select ??
+          item.isMultiSelect ??
+          item.IsMultiSelect ??
+          item.multiSelect,
+      ),
+    });
+  }
+  return out;
+}
+
+/**
+ * Parses `ask_question` tool output blocks (`A1: ...`) into an ordered answer array.
+ * @param {string} [rawContent]
+ * @returns {string[]}
+ */
+export function parseAskQuestionAnswers(rawContent) {
+  const text = String(rawContent || '').replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const answers = [];
+  let currentIdx = -1;
+  let currentLines = [];
+  const flush = () => {
+    if (currentIdx >= 0) {
+      answers[currentIdx] = currentLines.join('\n').trim();
+    }
+  };
+  for (const line of lines) {
+    if (currentIdx === -1 && /^(Created At|Completed At):/i.test(line.trim())) {
+      continue;
+    }
+    const m = /^A(\d+):\s?(.*)$/.exec(line);
+    if (m) {
+      flush();
+      currentIdx = Math.max(0, Number(m[1]) - 1);
+      currentLines = [m[2] ?? ''];
+    } else if (currentIdx >= 0) {
+      currentLines.push(line);
+    }
+  }
+  flush();
+  for (let i = 0; i < answers.length; i++) {
+    if (typeof answers[i] !== 'string') answers[i] = '';
+  }
+  return answers;
+}

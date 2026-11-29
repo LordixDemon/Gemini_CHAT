@@ -106,6 +106,7 @@ class BridgeController extends ChangeNotifier {
   bool loadingOlderSteps = false;
   bool loadingSessionDetail = false;
   List<ApprovalRequest> pendingApprovals = [];
+  List<PendingQuestion> pendingQuestions = [];
   List<PendingFileChange> pendingChanges = [];
   String? pendingChangeDiffPath;
   String pendingChangeDiffContent = '';
@@ -194,8 +195,14 @@ class BridgeController extends ChangeNotifier {
   final Map<String, List<Completer<String?>>> _artifactWaiters = {};
   final Map<String, Completer<Map<String, dynamic>?>> _uploadWaiters = {};
   final List<PendingOutboundPrompt> _pendingPrompts = [];
+  int _nextOptimisticSeq = AgentStep.optimisticStepIndex;
+  final Map<int, int> _optimisticBaselineSeq = <int, int>{};
   final Map<String, int> _stoppedSessionStepCounts = {};
   final Set<String> _workingSessionIds = <String>{};
+  final Set<String> _pendingQuestionSessionIds = <String>{};
+  final Set<int> _submittedQuestionStepSeqs = <int>{};
+
+  bool isQuestionStepSubmitted(int stepSeq) => _submittedQuestionStepSeqs.contains(stepSeq);
 
   void _emitChange() {
     if (_disposed) return;
@@ -964,8 +971,12 @@ class BridgeController extends ChangeNotifier {
 
   void _resetMachineSessionState() {
     _clearPendingPrompts();
+    _optimisticBaselineSeq.clear();
+    _nextOptimisticSeq = AgentStep.optimisticStepIndex;
     _stoppedSessionStepCounts.clear();
     _workingSessionIds.clear();
+    _pendingQuestionSessionIds.clear();
+    _submittedQuestionStepSeqs.clear();
     _stopResetTimer?.cancel();
     _stopResetTimer = null;
     stoppingSession = false;
@@ -987,6 +998,7 @@ class BridgeController extends ChangeNotifier {
     loadingSessionDetail = false;
     latencyNotifier.value = null;
     pendingApprovals = [];
+    pendingQuestions = [];
     pendingChanges = [];
     pendingAttachments = [];
     pendingChangeDiffPath = null;

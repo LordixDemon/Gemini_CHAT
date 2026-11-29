@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
@@ -30,6 +30,7 @@ import {
 import { BridgeServer } from '../packages/bridge-core/src/lan-server.mjs';
 import { WsPeer } from '../packages/bridge-core/src/rfc6455-ws.mjs';
 import { evaluateGatekeeperPayload, readStdin } from '../apps/agy-plugin/hooks/gatekeeper.mjs';
+import { parseAskQuestionArgs } from '../packages/protocol/src/index.mjs';
 
 test('AuthManager persists state, recovers from corruption, pairs via PIN/QR, and blocks replay/tampering', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-auth-test-'));
@@ -451,7 +452,7 @@ test('http-helpers, dispatchClientRpc, gatekeeper, CloudflareConnector, and star
       listSessions: () => [{ id: 's1' }],
       getSessionDetail: (id) => ({ id }),
       getArtifactContent: (_id, name) => ({ fileName: name, content: 'ok' }),
-      scanNow: () => {},
+      scanNow: () => { },
     },
     driver: {
       sendMessage: async (_id, prompt) => ({ ok: true, echoed: prompt }),
@@ -573,7 +574,7 @@ test('http-helpers, dispatchClientRpc, gatekeeper, CloudflareConnector, and star
       send(data) {
         sentFrames.push(JSON.parse(data));
       }
-      close() {}
+      close() { }
       emit(ev, payload) {
         for (const fn of this.listeners[ev] || []) fn(payload);
       }
@@ -1348,7 +1349,7 @@ test('BrainWatcher + chat.stop persist idle state, ignore orphan background task
         changes: null,
         auth: null,
         broadcast: (e) => broadcasts.push(e),
-        onStatusChanged: () => {},
+        onStatusChanged: () => { },
       },
     );
     assert.equal(replies[0].type, 'chat.stop.result');
@@ -1361,8 +1362,8 @@ test('BrainWatcher + chat.stop persist idle state, ignore orphan background task
     writeFileSync(
       activeTranscript,
       readFileSync(activeTranscript, 'utf-8') +
-        JSON.stringify({ step_index: 2, type: 'TOOL_OUTPUT', content: 'Aborted by user' }) +
-        '\n',
+      JSON.stringify({ step_index: 2, type: 'TOOL_OUTPUT', content: 'Aborted by user' }) +
+      '\n',
       'utf-8',
     );
     brain.scanNow(true);
@@ -1372,13 +1373,13 @@ test('BrainWatcher + chat.stop persist idle state, ignore orphan background task
     writeFileSync(
       activeTranscript,
       readFileSync(activeTranscript, 'utf-8') +
-        JSON.stringify({
-          step_index: 3,
-          type: 'USER_INPUT',
-          created_at: new Date(Date.now() + 2000).toISOString(),
-          content: 'новая задача',
-        }) +
-        '\n',
+      JSON.stringify({
+        step_index: 3,
+        type: 'USER_INPUT',
+        created_at: new Date(Date.now() + 2000).toISOString(),
+        content: 'новая задача',
+      }) +
+      '\n',
       'utf-8',
     );
     brain.scanNow(true);
@@ -1643,12 +1644,12 @@ if (cmd === 'send-message') {
       },
       { deviceName: 'TestPhone', reply: (env) => replies.push(env) },
       {
-        brain: { getSessionWorkspaceHint: () => '', clearSessionStopped: () => {} },
+        brain: { getSessionWorkspaceHint: () => '', clearSessionStopped: () => { } },
         driver,
-        approvals: { clearStop: () => {} },
+        approvals: { clearStop: () => { } },
         auth: {},
-        broadcast: () => {},
-        onStatusChanged: () => {},
+        broadcast: () => { },
+        onStatusChanged: () => { },
       },
     );
     assert.equal(replies.length, 1);
@@ -1969,7 +1970,7 @@ test('Code audit fixes: UTF-8 safeEqual, BrainWatcher incremental append/truncat
 
     // 5. P1 #6: BridgeServer closes idle unresponsive LAN WsPeer during _sweepLanPeers()
     const fakeSocket = new Duplex({
-      read() {},
+      read() { },
       write(_chunk, _enc, cb) {
         cb();
       },
@@ -2078,7 +2079,7 @@ test('Code audit fixes: UTF-8 safeEqual, BrainWatcher incremental append/truncat
         mockAuth.listDevices().map((d) => ({ ...d, online: d.id === 'dev_a' })),
       revokeDevice: (id) => mockAuth.revokeDevice(id),
       broadcast: (env) => broadcasts.push(env),
-      onStatusChanged: () => {},
+      onStatusChanged: () => { },
     };
     await dispatchClientRpc(
       { type: 'devices.list', reqId: 'r1', payload: {} },
@@ -2126,8 +2127,8 @@ test('dispatchClientRpc deduplicates retried chat.send and chat.new calls by req
     approvals: {},
     changes: null,
     auth: { updateSettings: () => ({}) },
-    broadcast: () => {},
-    onStatusChanged: () => {},
+    broadcast: () => { },
+    onStatusChanged: () => { },
   };
 
   const repliesA = [];
@@ -2162,4 +2163,410 @@ test('dispatchClientRpc deduplicates retried chat.send and chat.new calls by req
   assert.equal(newCalls, 1);
   assert.equal(newReplies[0].payload.conversationId, 'conv_new_1');
   assert.equal(newReplies[1].payload.conversationId, 'conv_new_1');
+});
+
+test('BrainWatcher parses interactive ask_question prompts, answers, and pending question state', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-ask-question-'));
+  try {
+    const brainRoot = join(tmp, 'antigravity', 'brain');
+    const convA = '99999999-aaaa-4bbb-8ccc-dddddddddddd';
+    const convB = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const logsA = join(brainRoot, convA, '.system_generated', 'logs');
+    const logsB = join(brainRoot, convB, '.system_generated', 'logs');
+    mkdirSync(logsA, { recursive: true });
+    mkdirSync(logsB, { recursive: true });
+
+    const txA = join(logsA, 'transcript.jsonl');
+    const questionsPayload = [
+      {
+        question: 'Куда сохраняем конфиг?',
+        is_multi_select: false,
+        options: ['(Recommended) В корень проекта', 'В ~/.config'],
+      },
+      {
+        question: 'Какие модули включить?',
+        is_multi_select: true,
+        options: ['(Recommended) LAN', 'Cloudflare'],
+      },
+    ];
+    writeFileSync(
+      txA,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\nНастрой проект\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: 'Нужно уточнить пару деталей.',
+          tool_calls: [
+            {
+              name: 'ask_question',
+              args: { questions: JSON.stringify(questionsPayload) },
+            },
+          ],
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    const watcher = new BrainWatcher({ brainRoots: [brainRoot] });
+    const deltas = [];
+    watcher.on('steps_delta', (d) => deltas.push(d));
+
+    const detail1 = watcher.getSessionDetail(convA, 50);
+    assert.ok(detail1);
+    assert.equal(detail1.summary.hasPendingQuestion, true);
+    assert.equal(detail1.summary.status, 'idle');
+    const qStep1 = detail1.steps.find((s) => s.toolCalls?.some((t) => t.questionPrompt));
+    assert.ok(qStep1);
+    const qp1 = qStep1.toolCalls[0].questionPrompt;
+    assert.equal(qp1.answered, false);
+    assert.equal(qp1.questions.length, 2);
+    assert.equal(qp1.questions[0].isMultiSelect, false);
+    assert.equal(qp1.questions[1].isMultiSelect, true);
+
+    // Incrementally append Antigravity GENERIC answer step -> resolves pending question & emits updated step in steps_delta
+    appendFileSync(
+      txA,
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        content:
+          'Created At: 2026-11-29T01:00:00Z\nCompleted At: 2026-11-29T01:00:15Z\nA1: (Recommended) В корень проекта\nA2: LAN, Cloudflare\n',
+      }) + '\n',
+      'utf-8',
+    );
+    watcher.scanNow(true);
+
+    const detail2 = watcher.getSessionDetail(convA, 50);
+    assert.equal(detail2.summary.hasPendingQuestion, false);
+    const qp2 = detail2.steps[1].toolCalls[0].questionPrompt;
+    assert.equal(qp2.answered, true);
+    assert.deepEqual(qp2.answers, ['(Recommended) В корень проекта', 'LAN, Cloudflare']);
+    const emittedQDelta = deltas.find(
+      (d) =>
+        d.conversationId === convA &&
+        d.steps.some((s) => s.toolCalls?.some((t) => t.questionPrompt?.answered === true)),
+    );
+    assert.ok(emittedQDelta);
+
+    // Conversation B: Array args.questions + user replies via chat (USER_INPUT) instead of GENERIC
+    writeFileSync(
+      join(logsB, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nСтарт\n</USER_REQUEST>' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: '',
+          tool_calls: [
+            {
+              name: 'ask_question',
+              args: { questions: [{ question: 'Продолжаем?', options: ['Да', 'Нет'], is_multi_select: false }] },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\nДа, продолжаем\n</USER_REQUEST>',
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const detailB = watcher.getSessionDetail(convB, 50);
+    assert.equal(detailB.summary.hasPendingQuestion, false);
+    assert.equal(detailB.steps[1].toolCalls[0].questionPrompt.answered, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ApprovalGate intercepts ask_question hook, delivers mobile answer via deny reason, and supports desktop forward & stop', async () => {
+  let mobileConnected = true;
+  let mode = 'ask-mobile';
+  const gate = new ApprovalGate({
+    getMode: () => mode,
+    hasActiveMobileClients: () => mobileConnected,
+    defaultTimeoutMs: 500,
+    questionTimeoutMs: 120,
+  });
+
+  const requested = [];
+  const resolved = [];
+  gate.on('question_requested', (q) => requested.push(q));
+  gate.on('question_resolved', (r) => resolved.push(r));
+
+  const qPayload = {
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-q-live-1',
+    toolCall: {
+      name: 'ask_question',
+      args: {
+        questions: [
+          { question: 'Куда сохранять?', options: ['(Recommended) В корень', 'В build'], is_multi_select: false },
+          { question: 'Какие платформы?', options: ['Android', 'iOS'], is_multi_select: true },
+        ],
+      },
+    },
+  };
+
+  // 1. Live mobile answer unblocks ask_question with deny + structured answers
+  const evalPromise = gate.evaluateHook(qPayload, 2000);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(requested.length, 1);
+  assert.equal(gate.listPendingQuestions().length, 1);
+  const qId = requested[0].id;
+  const ansRes = gate.answerQuestion({
+    id: qId,
+    answers: ['(Recommended) В корень', 'Android, iOS'],
+    formattedText: 'Q1 (Куда сохранять?): В корень\nQ2 (Какие платформы?): Android, iOS',
+    byDevice: 'Pixel',
+  });
+  assert.equal(ansRes.ok, true);
+  const hookOut1 = await evalPromise;
+  assert.equal(hookOut1.decision, 'deny');
+  assert.match(hookOut1.reason, /В корень/);
+  assert.match(hookOut1.reason, /Android, iOS/);
+  assert.equal(gate.listPendingQuestions().length, 0);
+
+  // 2. Forward to Desktop lets native ask_question UI open (`allow`)
+  const fwdPromise = gate.evaluateHook(qPayload, 2000);
+  await new Promise((r) => setTimeout(r, 15));
+  const fwdId = requested[1].id;
+  const fwdRes = gate.forwardQuestionToDesktop({ id: fwdId, byDevice: 'Pixel' });
+  assert.equal(fwdRes.ok, true);
+  const hookOut2 = await fwdPromise;
+  assert.equal(hookOut2.decision, 'allow');
+
+  // 3. Timeout gracefully falls back to Desktop (`allow`)
+  const timedOut = await gate.evaluateHook(qPayload, 35);
+  assert.equal(timedOut.decision, 'allow');
+
+  // 4. Mobile Stop aborts active question (`deny`)
+  const stopPromise = gate.evaluateHook(qPayload, 2000);
+  await new Promise((r) => setTimeout(r, 15));
+  const stopRes = gate.requestStop('conv-q-live-1', 'Pixel');
+  assert.equal(stopRes.abortedQuestions, 1);
+  const hookOutStop = await stopPromise;
+  assert.equal(hookOutStop.decision, 'deny');
+  gate.clearStop('conv-q-live-1');
+
+  // 5. Offline mobile immediately allows ask_question on Desktop, whereas observe mode WITH connected mobile STILL intercepts
+  mobileConnected = false;
+  assert.equal((await gate.evaluateHook(qPayload, 2000)).decision, 'allow');
+  mobileConnected = true;
+  mode = 'observe';
+  const obsPromise = gate.evaluateHook(qPayload, 2000);
+  await new Promise((r) => setTimeout(r, 15));
+  const obsItem = gate.listPendingQuestions()[0];
+  assert.ok(obsItem);
+  gate.answerQuestion({
+    id: obsItem.id,
+    answers: ['В build'],
+    formattedText: 'Q1: В build',
+    byDevice: 'Pixel',
+  });
+  const obsOut = await obsPromise;
+  assert.equal(obsOut.decision, 'deny');
+  assert.match(obsOut.reason, /В build/);
+  assert.ok(resolved.length >= 5);
+});
+
+test('dispatchClientRpc handles question.answer and question.forward_desktop', async () => {
+  const calls = [];
+  const replies = [];
+  const approvals = {
+    answerQuestion: (arg) => {
+      calls.push(['answer', arg]);
+      return { ok: true };
+    },
+    forwardQuestionToDesktop: (arg) => {
+      calls.push(['forward', arg]);
+      return { ok: true };
+    },
+  };
+  await dispatchClientRpc(
+    { id: 'r_q1', type: 'question.answer', payload: { id: 'qst_1', answers: ['Да'], formattedText: 'Q1: Да' } },
+    { deviceName: 'Phone', reply: (env) => replies.push(env) },
+    { approvals },
+  );
+  await dispatchClientRpc(
+    { id: 'r_q2', type: 'question.forward_desktop', payload: { id: 'qst_2' } },
+    { deviceName: 'Phone', reply: (env) => replies.push(env) },
+    { approvals },
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][0], 'answer');
+  assert.equal(calls[0][1].id, 'qst_1');
+  assert.equal(replies[0].type, 'question.answer.result');
+  assert.equal(calls[1][0], 'forward');
+  assert.equal(calls[1][1].id, 'qst_2');
+  assert.equal(replies[1].type, 'question.forward_desktop.result');
+});
+
+test('BrainWatcher deduplicates SYSTEM_SDK mirror across intervening planner step and flushes deltas after scanNow(false)', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-dedup-delta-'));
+  try {
+    const brainRoot = join(tmp, 'antigravity', 'brain');
+    const convId = 'conv-dedup-delta-01';
+    const logsDir = join(brainRoot, convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const tx = join(logsDir, 'transcript.jsonl');
+
+    writeFileSync(
+      tx,
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-11-29T01:00:00Z',
+        content: '<USER_REQUEST>\nПривет\n</USER_REQUEST>',
+      }) + '\n',
+      'utf-8',
+    );
+
+    const watcher = new BrainWatcher({ brainRoots: [brainRoot] });
+    const deltas = [];
+    watcher.on('steps_delta', (d) => deltas.push(d));
+    watcher.scanNow(false);
+
+    // Append mobile SYSTEM_MESSAGE with trailing spaces, an intervening tool-call PLANNER_RESPONSE, then SYSTEM_SDK CRLF echo
+    appendFileSync(
+      tx,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          created_at: '2026-11-29T01:00:05Z',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-29T01:00:05Z sender=system content=проверь сборку   \nвторая строка  \n</SYSTEM_MESSAGE>',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-29T01:00:06Z',
+          content: 'Смотрю…',
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }],
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'USER_INPUT',
+          source: 'SYSTEM_SDK',
+          created_at: '2026-11-29T01:00:07Z',
+          content: '<USER_REQUEST>\r\nпроверь сборку\r\nвторая строка\r\n</USER_REQUEST>',
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    // Silent scan first (e.g. triggered by getSessionDetail / getSnapshot before timer ticks), then scanNow(true)
+    watcher.scanNow(false);
+    assert.equal(deltas.length, 0);
+    watcher.scanNow(true);
+
+    const convDeltas = deltas.filter((d) => d.conversationId === convId);
+    assert.equal(convDeltas.length, 1);
+    const detail = watcher.getSessionDetail(convId, 50);
+    const userSteps = detail.steps.filter((s) => s.role === 'user');
+    assert.equal(userSteps.length, 2);
+    assert.equal(userSteps[1].source, 'mobile');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('parseAskQuestionArgs handles protobuf Struct/ListValue wrappers, double-encoded JSON, PascalCase keys, and option objects', () => {
+  // 1. Protobuf Struct/ListValue/Value encoding
+  const protoArgs = {
+    questions: {
+      listValue: {
+        values: [
+          {
+            structValue: {
+              fields: {
+                Question: { stringValue: 'Куда разворачиваем?' },
+                IsMultiSelect: { boolValue: false },
+                Choices: {
+                  listValue: {
+                    values: [
+                      { structValue: { fields: { label: { stringValue: 'Локально' } } } },
+                      { stringValue: 'В Docker' },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
+  const parsedProto = parseAskQuestionArgs(protoArgs);
+  assert.equal(parsedProto.length, 1);
+  assert.equal(parsedProto[0].question, 'Куда разворачиваем?');
+  assert.equal(parsedProto[0].isMultiSelect, false);
+  assert.deepEqual(parsedProto[0].options, ['Локально', 'В Docker']);
+
+  // 2. Double-JSON encoded string
+  const doubleJson = JSON.stringify(
+    JSON.stringify([{ prompt: 'Продолжить?', options: [{ value: 'Да' }, { title: 'Нет' }], multiSelect: true }]),
+  );
+  const parsedDouble = parseAskQuestionArgs({ questions: doubleJson });
+  assert.equal(parsedDouble.length, 1);
+  assert.equal(parsedDouble[0].question, 'Продолжить?');
+  assert.equal(parsedDouble[0].isMultiSelect, true);
+  assert.deepEqual(parsedDouble[0].options, ['Да', 'Нет']);
+});
+
+test('ApprovalGate uses getFallbackQuestions when args empty, respects hasRecentMobileClients grace, and logs explicit fallback reasons', async () => {
+  let active = false;
+  let recent = true;
+  const gate = new ApprovalGate({
+    getMode: () => 'observe',
+    hasActiveMobileClients: () => active,
+    hasRecentMobileClients: () => recent,
+    getFallbackQuestions: ({ conversationId }) =>
+      conversationId === 'conv-fb'
+        ? [{ question: 'Из транскрипта?', options: ['Да', 'Нет'], isMultiSelect: false }]
+        : [],
+    questionTimeoutMs: 500,
+  });
+
+  // 1. Empty tc.args + offline instant flag, but recent grace is true -> falls back to transcript questions & intercepts!
+  const requested = [];
+  gate.on('question_requested', (q) => requested.push(q));
+  const p = gate.evaluateHook(
+    { hookEventName: 'PreToolUse', conversationId: 'conv-fb', toolCall: { name: 'ask_question', args: {} } },
+    2000,
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(requested.length, 1);
+  assert.equal(requested[0].questions[0].question, 'Из транскрипта?');
+  gate.answerQuestion({ id: requested[0].id, answers: ['Да'], formattedText: 'Q1: Да', byDevice: 'Phone' });
+  const res1 = await p;
+  assert.equal(res1.decision, 'deny');
+  assert.match(res1.reason, /Да/);
+
+  // 2. Empty questions everywhere -> records empty questions key diagnostics
+  const res2 = await gate.evaluateHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-empty',
+    toolCall: { name: 'ask_question', args: { weirdKey: 123 } },
+  });
+  assert.equal(res2.decision, 'allow');
+  assert.match(gate.listHistory(1)[0].decision, /empty questions, keys=weirdKey/);
+
+  // 3. No recent mobile client -> records no mobile client reason
+  recent = false;
+  const res3 = await gate.evaluateHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-fb',
+    toolCall: { name: 'ask_question', args: {} },
+  });
+  assert.equal(res3.decision, 'allow');
+  assert.match(gate.listHistory(1)[0].decision, /no mobile client/);
 });

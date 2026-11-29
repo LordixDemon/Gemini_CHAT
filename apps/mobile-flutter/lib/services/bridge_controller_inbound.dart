@@ -22,18 +22,45 @@ extension _BridgeControllerInbound on BridgeController {
     }
   }
 
-  String _normPrompt(String text) => text.replaceAll('\r\n', '\n').trim();
+  String _normPrompt(String text) => text
+      .replaceAll('\r\n', '\n')
+      .split('\n')
+      .map((line) => line.replaceFirst(RegExp(r'[ \t]+$'), ''))
+      .join('\n')
+      .trim();
 
-  bool _optimisticMatchedByRealSteps(AgentStep opt, Iterable<AgentStep> realSteps) {
-    final target = _normPrompt(opt.content);
-    for (final step in realSteps) {
-      if (step.isOptimistic || step.role != 'user') continue;
-      if (_normPrompt(step.content) != target) continue;
-      if (opt.seq == AgentStep.optimisticStepIndex || step.seq > (opt.seq - 100000)) {
-        return true;
+  List<AgentStep> _keepUnmatchedOptimistic(
+    List<AgentStep> pendingOptimistic,
+    Iterable<AgentStep> realSteps,
+  ) {
+    if (pendingOptimistic.isEmpty) return const [];
+    final realUsers = realSteps
+        .where((s) => !s.isOptimistic && s.role == 'user')
+        .toList();
+    final matchedRealSeqs = <int>{};
+    final remaining = <AgentStep>[];
+
+    for (final opt in pendingOptimistic) {
+      final target = _normPrompt(opt.content);
+      final baselineSeq = _optimisticBaselineSeq[opt.seq] ??
+          (opt.seq >= AgentStep.optimisticStepIndex ? -1 : opt.seq - 100000);
+      AgentStep? matched;
+      for (final step in realUsers) {
+        if (matchedRealSeqs.contains(step.seq)) continue;
+        if (_normPrompt(step.content) != target) continue;
+        if (step.seq > baselineSeq) {
+          matched = step;
+          break;
+        }
+      }
+      if (matched != null) {
+        matchedRealSeqs.add(matched.seq);
+        _optimisticBaselineSeq.remove(opt.seq);
+      } else {
+        remaining.add(opt);
       }
     }
-    return false;
+    return remaining;
   }
 
   void _updateOptimisticStepStatus(int? optimisticSeq, String nextStatus) {
@@ -67,6 +94,7 @@ extension _BridgeControllerInbound on BridgeController {
 
   void _updateWorkingTrackerAndNotify(List<SessionSummary> nextSessions, {bool notify = true}) {
     final nextWorking = <String>{};
+    final nextPendingQ = <String>{};
     for (final s in nextSessions) {
       if (s.status == 'working') {
         nextWorking.add(s.id);
@@ -86,13 +114,52 @@ extension _BridgeControllerInbound on BridgeController {
           }),
         );
       }
+      if (s.hasPendingQuestion) {
+        nextPendingQ.add(s.id);
+        if (notify &&
+            !_pendingQuestionSessionIds.contains(s.id) &&
+            _appInBackground &&
+            notificationsEnabled) {
+          final title = TelemetryFormatters.cleanSessionTitle(s.title);
+          unawaited(
+            _invokeAndroidMethod<bool>('showNotification', {
+              'id': 74433,
+              'channel': 'approvals',
+              'title': 'Агент задал вопрос',
+              'body': title,
+              'conversationId': s.id,
+            }),
+          );
+        }
+      }
     }
     _workingSessionIds
       ..clear()
       ..addAll(nextWorking);
+    _pendingQuestionSessionIds
+      ..clear()
+      ..addAll(nextPendingQ);
   }
 
   void _updateSingleWorkingTrackerAndNotify(SessionSummary s) {
+    if (s.hasPendingQuestion) {
+      final added = _pendingQuestionSessionIds.add(s.id);
+      if (added && _appInBackground && notificationsEnabled) {
+        final title = TelemetryFormatters.cleanSessionTitle(s.title);
+        unawaited(
+          _invokeAndroidMethod<bool>('showNotification', {
+            'id': 74433,
+            'channel': 'approvals',
+            'title': 'Агент задал вопрос',
+            'body': title,
+            'conversationId': s.id,
+          }),
+        );
+      }
+    } else {
+      _pendingQuestionSessionIds.remove(s.id);
+    }
+
     if (s.status == 'working') {
       _workingSessionIds.add(s.id);
       return;
@@ -189,6 +256,12 @@ extension _BridgeControllerInbound on BridgeController {
           pendingApprovals = (p['pendingApprovals'] as List)
               .whereType<Map>()
               .map((e) => ApprovalRequest.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        if (p['pendingQuestions'] is List) {
+          pendingQuestions = (p['pendingQuestions'] as List)
+              .whereType<Map>()
+              .map((e) => PendingQuestion.fromJson(Map<String, dynamic>.from(e)))
               .toList();
         }
         if (p['pendingChanges'] is List) {
@@ -291,11 +364,7 @@ extension _BridgeControllerInbound on BridgeController {
               activeVisibleStepCount > loadedSteps.length;
           if (prevConvId != null && prevConvId == activeConversationId) {
             final pendingOptimistic = activeSteps.where((s) => s.isOptimistic).toList();
-            for (final opt in pendingOptimistic) {
-              if (!_optimisticMatchedByRealSteps(opt, loadedSteps)) {
-                loadedSteps.add(opt);
-              }
-            }
+            loadedSteps.addAll(_keepUnmatchedOptimistic(pendingOptimistic, loadedSteps));
           }
           activeSteps = loadedSteps;
           activeArtifacts = (map['artifacts'] as List? ?? const [])
@@ -337,23 +406,14 @@ extension _BridgeControllerInbound on BridgeController {
               for (final s in activeSteps)
                 if (!s.isOptimistic) s.seq: s,
             };
-            final arrivedUserContents = <String>{};
             for (final item in p['steps'] as List) {
               if (item is Map) {
                 final step = AgentStep.fromJson(Map<String, dynamic>.from(item));
                 bySeq[step.seq] = step;
-                if (step.role == 'user') {
-                  arrivedUserContents.add(_normPrompt(step.content));
-                }
               }
             }
             final merged = bySeq.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
-            for (final opt in pendingOptimistic) {
-              if (!arrivedUserContents.contains(_normPrompt(opt.content)) &&
-                  !_optimisticMatchedByRealSteps(opt, merged)) {
-                merged.add(opt);
-              }
-            }
+            merged.addAll(_keepUnmatchedOptimistic(pendingOptimistic, merged));
             activeSteps = merged;
           }
           if (activeConversationId != null) {
@@ -447,6 +507,36 @@ extension _BridgeControllerInbound on BridgeController {
       case 'approval.resolved':
         final rid = p['id']?.toString();
         pendingApprovals.removeWhere((a) => a.id == rid);
+        _emitChange();
+        break;
+
+      case 'question.requested':
+        final pq = PendingQuestion.fromJson(p);
+        pendingQuestions.removeWhere((q) => q.id == pq.id);
+        pendingQuestions.add(pq);
+        final qNowMs = DateTime.now().millisecondsSinceEpoch;
+        if (qNowMs - _lastApprovalHapticMs >= 1500) {
+          _lastApprovalHapticMs = qNowMs;
+          HapticFeedback.mediumImpact();
+        }
+        if (_appInBackground && notificationsEnabled) {
+          final firstQ = pq.questions.isNotEmpty ? pq.questions.first.question : pq.summary;
+          unawaited(
+            _invokeAndroidMethod<bool>('showNotification', {
+              'id': 74433,
+              'channel': 'approvals',
+              'title': 'Агент задаёт вопрос',
+              'body': firstQ,
+              'conversationId': pq.conversationId,
+            }),
+          );
+        }
+        _emitChange();
+        break;
+
+      case 'question.resolved':
+        final qid = p['id']?.toString();
+        pendingQuestions.removeWhere((q) => q.id == qid);
         _emitChange();
         break;
 

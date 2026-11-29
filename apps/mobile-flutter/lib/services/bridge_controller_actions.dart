@@ -5,6 +5,9 @@ extension BridgeControllerActions on BridgeController {
     activeConversationId = conversationId;
     activeSteps = [];
     activeArtifacts = [];
+    _submittedQuestionStepSeqs.clear();
+    _optimisticBaselineSeq.clear();
+    _nextOptimisticSeq = AgentStep.optimisticStepIndex;
     activeMaxSteps = 250;
     activeVisibleStepCount = 0;
     activeHasMoreSteps = false;
@@ -40,6 +43,9 @@ extension BridgeControllerActions on BridgeController {
     activeConversationId = null;
     activeSteps = [];
     activeArtifacts = [];
+    _submittedQuestionStepSeqs.clear();
+    _optimisticBaselineSeq.clear();
+    _nextOptimisticSeq = AgentStep.optimisticStepIndex;
     activeMaxSteps = 250;
     activeVisibleStepCount = 0;
     activeHasMoreSteps = false;
@@ -316,9 +322,11 @@ extension BridgeControllerActions on BridgeController {
 
     if (activeConversationId != null) {
       _stoppedSessionStepCounts.remove(activeConversationId);
-      final nextOptimisticSeq = activeSteps.isEmpty
-          ? AgentStep.optimisticStepIndex
-          : (activeSteps.last.seq + 100000);
+      final realBaselineSeq = activeSteps
+          .where((s) => !s.isOptimistic)
+          .fold<int>(-1, (prev, s) => s.seq > prev ? s.seq : prev);
+      final nextOptimisticSeq = _nextOptimisticSeq++;
+      _optimisticBaselineSeq[nextOptimisticSeq] = realBaselineSeq;
       activeSteps = [
         ...activeSteps,
         AgentStep(
@@ -356,6 +364,47 @@ extension BridgeControllerActions on BridgeController {
     }
   }
 
+  void submitQuestionAnswers({
+    required int stepSeq,
+    required List<({String question, List<String> selectedOptions, String customAnswer})> responses,
+  }) {
+    final formattedItems = <({String question, List<String> values})>[];
+    for (final r in responses) {
+      final values = <String>[
+        for (final opt in r.selectedOptions)
+          if (opt.trim().isNotEmpty) opt.trim(),
+        if (r.customAnswer.trim().isNotEmpty) r.customAnswer.trim(),
+      ];
+      if (values.isNotEmpty) {
+        formattedItems.add((question: r.question.trim(), values: values));
+      }
+    }
+    if (formattedItems.isEmpty) return;
+
+    final String composed;
+    if (formattedItems.length == 1) {
+      final single = formattedItems.first;
+      final ans = single.values.length == 1
+          ? single.values.first
+          : single.values.map((v) => '- $v').join('\n');
+      composed = 'Ответ на «${single.question}»:\n$ans';
+    } else {
+      final buf = StringBuffer('Ответы на вопросы:\n\n');
+      for (var i = 0; i < formattedItems.length; i++) {
+        final item = formattedItems[i];
+        final ans = item.values.join('; ');
+        buf.writeln('${i + 1}. ${item.question}');
+        buf.writeln('Ответ: $ans');
+        if (i < formattedItems.length - 1) buf.writeln();
+      }
+      composed = buf.toString().trim();
+    }
+
+    _submittedQuestionStepSeqs.add(stepSeq);
+    _emitChange();
+    sendPrompt(composed);
+  }
+
   void retryFailedPrompt(int optimisticSeq) {
     final idx = activeSteps.indexWhere((s) => s.isOptimistic && s.seq == optimisticSeq);
     if (idx == -1) return;
@@ -381,6 +430,38 @@ extension BridgeControllerActions on BridgeController {
   void decideApproval(String id, String decision) {
     sendRpc('approval.decide', {'id': id, 'decision': decision});
     pendingApprovals.removeWhere((a) => a.id == id);
+    _emitChange();
+  }
+
+  void answerPendingQuestion(
+    String id,
+    List<({String question, List<String> selectedOptions, String customAnswer})> responses,
+  ) {
+    final answersList = <String>[];
+    final lines = <String>[];
+    for (var i = 0; i < responses.length; i++) {
+      final item = responses[i];
+      final values = <String>[
+        ...item.selectedOptions.where((e) => e.trim().isNotEmpty),
+        if (item.customAnswer.trim().isNotEmpty) item.customAnswer.trim(),
+      ];
+      final answerStr = values.isEmpty ? '—' : values.join(', ');
+      answersList.add(answerStr);
+      lines.add('Q${i + 1} (${item.question}): $answerStr');
+    }
+
+    sendRpc('question.answer', {
+      'id': id,
+      'answers': answersList,
+      'formattedText': lines.join('\n'),
+    });
+    pendingQuestions.removeWhere((q) => q.id == id);
+    _emitChange();
+  }
+
+  void forwardQuestionToDesktop(String id) {
+    sendRpc('question.forward_desktop', {'id': id});
+    pendingQuestions.removeWhere((q) => q.id == id);
     _emitChange();
   }
 

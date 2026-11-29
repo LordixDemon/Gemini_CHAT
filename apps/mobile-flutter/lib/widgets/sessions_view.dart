@@ -693,7 +693,7 @@ class _SessionTile extends StatelessWidget {
         ? TelemetryColors.live
         : isError
             ? TelemetryColors.danger
-            : TelemetryColors.textDim;
+            : (session.hasPendingQuestion ? TelemetryColors.cyan : TelemetryColors.textDim);
 
     final timeStr = TelemetryFormatters.relativeTime(session.updatedAtMs);
     final activityStr = TelemetryFormatters.cleanActivity(session.lastActivity);
@@ -847,6 +847,12 @@ class _SessionTile extends StatelessWidget {
                         icon: Icons.description_outlined,
                         label: '${session.artifactCount} док.',
                         accent: TelemetryColors.accentBright,
+                      ),
+                    if (session.hasPendingQuestion)
+                      const _MetaPill(
+                        icon: Icons.quiz_outlined,
+                        label: 'Ждёт ответа',
+                        accent: TelemetryColors.cyan,
                       ),
                     if (showCachedBadge)
                       const _MetaPill(

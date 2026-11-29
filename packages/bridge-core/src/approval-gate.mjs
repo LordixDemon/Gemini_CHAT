@@ -5,7 +5,12 @@
  */
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { cleanArgsObject, isSafeCommand, summarizeToolCall } from '@agy-remote/protocol';
+import {
+  cleanArgsObject,
+  isSafeCommand,
+  parseAskQuestionArgs,
+  summarizeToolCall,
+} from '@agy-remote/protocol';
 
 export class ApprovalGate extends EventEmitter {
   /**
@@ -13,6 +18,7 @@ export class ApprovalGate extends EventEmitter {
    *   getMode: () => string,
    *   hasActiveMobileClients: () => boolean,
    *   defaultTimeoutMs?: number,
+   *   questionTimeoutMs?: number,
    *   changeTracker?: import('./change-tracker.mjs').ChangeTracker | null,
    *   getDefaultWorkspace?: () => string
    * }} opts
@@ -21,10 +27,14 @@ export class ApprovalGate extends EventEmitter {
     super();
     this.getMode = opts.getMode;
     this.hasActiveMobileClients = opts.hasActiveMobileClients;
+    this.hasRecentMobileClients = opts.hasRecentMobileClients || opts.hasActiveMobileClients;
+    this.getFallbackQuestions = opts.getFallbackQuestions || null;
     this.defaultTimeoutMs = opts.defaultTimeoutMs || 50_000;
+    this.questionTimeoutMs = opts.questionTimeoutMs || 165_000;
     this.changeTracker = opts.changeTracker || null;
     this.getDefaultWorkspace = opts.getDefaultWorkspace || (() => '');
     this.pending = new Map(); // id -> { item, resolve, timer }
+    this.pendingQuestions = new Map(); // id -> { item, resolve, timer }
     this.history = [];
     this.sessionAllowRules = new Set(); // `${conversationId}:${toolName}`
     this.stoppedConversations = new Map(); // convId ('*' for all) -> expiresAtMs
@@ -32,7 +42,7 @@ export class ApprovalGate extends EventEmitter {
 
   /**
    * Sets an immediate mobile Stop/Interrupt latch for `conversationId` and denies any
-   * currently pending `PreToolUse` approval for that session.
+   * currently pending `PreToolUse` approval or question for that session.
    */
   requestStop(conversationId = '', byDevice = 'Antigravity Mobile') {
     const key = conversationId && conversationId.trim() ? conversationId.trim() : '*';
@@ -53,7 +63,31 @@ export class ApprovalGate extends EventEmitter {
         })
       : { count: 0, resolved: [] };
 
-    return { ok: true, conversationId: key, abortedApprovals: batch.count };
+    let abortedQuestions = 0;
+    for (const [qid, qEntry] of [...this.pendingQuestions.entries()]) {
+      if (key === '*' || qEntry.item.conversationId === key) {
+        clearTimeout(qEntry.timer);
+        this.pendingQuestions.delete(qid);
+        const record = {
+          ...qEntry.item,
+          decision: 'deny',
+          reason: `Остановлено пользователем с ${byDevice}.`,
+          byDevice,
+          resolvedAt: Date.now(),
+        };
+        this._recordHistory(record);
+        this.emit('question_resolved', record);
+        qEntry.resolve({ decision: 'deny', reason: record.reason });
+        abortedQuestions += 1;
+      }
+    }
+
+    return {
+      ok: true,
+      conversationId: key,
+      abortedApprovals: batch.count,
+      abortedQuestions,
+    };
   }
 
   clearStop(conversationId = '') {
@@ -84,6 +118,10 @@ export class ApprovalGate extends EventEmitter {
     return [...this.pending.values()].map((entry) => entry.item);
   }
 
+  listPendingQuestions() {
+    return [...this.pendingQuestions.values()].map((entry) => entry.item);
+  }
+
   listHistory(limit = 25) {
     return this.history.slice(-limit).reverse();
   }
@@ -93,7 +131,7 @@ export class ApprovalGate extends EventEmitter {
    * Returns an Antigravity-compliant Hook stdout object:
    *   `{ decision: 'allow' | 'deny' | 'ask', reason?: string }`
    */
-  async evaluateHook(hookPayload = {}, timeoutMs = this.defaultTimeoutMs) {
+  async evaluateHook(hookPayload = {}, timeoutMs = undefined) {
     const mode = this.getMode() || 'ask-mobile';
     const tc = hookPayload.toolCall || {};
     const toolName = tc.name || 'unknown_tool';
@@ -108,6 +146,73 @@ export class ApprovalGate extends EventEmitter {
       this._recordHistory({ toolName, summary, conversationId, decision: 'deny (mobile stop)' });
       return { decision: 'deny', reason: stopReason };
     }
+
+    // 0b. Intercept `ask_question` before Desktop blocks on an interactive UI modal so mobile users
+    //     can answer directly in real time, returning structured answers back via hook deny-reason.
+    if (toolName === 'ask_question') {
+      let questions = parseAskQuestionArgs(args);
+      if (questions.length === 0 && tc.args) {
+        questions = parseAskQuestionArgs(tc.args);
+      }
+      if (questions.length === 0 && typeof this.getFallbackQuestions === 'function') {
+        try {
+          const fallback = this.getFallbackQuestions({
+            conversationId,
+            transcriptPath: hookPayload.transcriptPath || '',
+          });
+          if (Array.isArray(fallback) && fallback.length > 0) {
+            questions = fallback;
+          }
+        } catch {}
+      }
+      const hasMobile = Boolean(this.hasRecentMobileClients());
+      if (questions.length === 0 || !hasMobile) {
+        const argKeys = Object.keys(tc.args || {}).join(',') || 'none';
+        const fallbackReason = !hasMobile
+          ? 'no mobile client'
+          : `empty questions, keys=${argKeys}`;
+        this._recordHistory({
+          toolName,
+          summary,
+          conversationId,
+          decision: `allow (question desktop fallback: ${fallbackReason})`,
+        });
+        return { decision: 'allow' };
+      }
+
+      const effectiveQTimeoutMs = timeoutMs ?? this.questionTimeoutMs;
+      const id = `qst_${randomBytes(6).toString('hex')}`;
+      const now = Date.now();
+      const item = {
+        id,
+        conversationId,
+        toolName,
+        summary,
+        questions,
+        createdAt: now,
+        expiresAt: now + effectiveQTimeoutMs,
+      };
+
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.pendingQuestions.delete(id);
+          const resolved = {
+            ...item,
+            decision: 'allow',
+            reason: 'Timed out waiting for mobile answer; falling back to Desktop UI.',
+            resolvedAt: Date.now(),
+          };
+          this._recordHistory(resolved);
+          this.emit('question_resolved', resolved);
+          resolve({ decision: 'allow' });
+        }, effectiveQTimeoutMs);
+
+        this.pendingQuestions.set(id, { item, resolve, timer });
+        this.emit('question_requested', item);
+      });
+    }
+
+    const effectiveTimeoutMs = timeoutMs ?? this.defaultTimeoutMs;
 
     const fileCheck =
       this.changeTracker && (toolName === 'write_file' || toolName === 'edit_file')
@@ -188,11 +293,85 @@ export class ApprovalGate extends EventEmitter {
         this._recordHistory({ ...item, decision: 'timeout_fallback_ask' });
         this.emit('approval_resolved', { id, decision: 'ask', reason: 'Timed out waiting for mobile' });
         resolve({ decision: 'ask' });
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
 
       this.pending.set(id, { item, resolve, timer });
       this.emit('approval_requested', item);
     });
+  }
+
+  /**
+   * Resolves a pending intercepted `ask_question` hook using answers supplied from mobile.
+   * Returns `{ decision: 'deny', reason }` to the hook so Desktop does not pop up an extra modal
+   * and the agent immediately receives all answers to continue without re-asking.
+   * @param {{ id: string, answers?: string[], formattedText?: string, byDevice?: string }} input
+   */
+  answerQuestion(input = {}) {
+    const entry = this.pendingQuestions.get(input?.id);
+    if (!entry) {
+      return { ok: false, error: 'Pending question not found or already resolved.' };
+    }
+
+    clearTimeout(entry.timer);
+    this.pendingQuestions.delete(input.id);
+
+    const byDevice = input.byDevice || 'Antigravity Mobile';
+    const answersList = Array.isArray(input.answers)
+      ? input.answers.map((a) => String(a ?? '').trim())
+      : [];
+    let answerBlock = String(input.formattedText || '').trim();
+    if (!answerBlock) {
+      answerBlock = entry.item.questions
+        .map((q, idx) => `Q${idx + 1} (${q.question}): ${answersList[idx] || '—'}`)
+        .join('\n');
+    }
+
+    const reason =
+      `Ответы пользователя получены с ${byDevice} (интерактивная форма):\n` +
+      `${answerBlock}\n` +
+      'НЕ вызывай ask_question повторно для этих вопросов — считай их отвеченными и сразу продолжай выполнение с учётом ответов выше.';
+
+    const record = {
+      ...entry.item,
+      decision: 'deny',
+      answers: answersList,
+      reason,
+      byDevice,
+      resolvedAt: Date.now(),
+    };
+    this._recordHistory(record);
+    this.emit('question_resolved', record);
+    entry.resolve({ decision: 'deny', reason });
+
+    return { ok: true, resolved: record };
+  }
+
+  /**
+   * Lets a pending `ask_question` proceed natively to Desktop IDE UI (`decision: 'allow'`).
+   * @param {{ id: string, byDevice?: string }} input
+   */
+  forwardQuestionToDesktop(input = {}) {
+    const entry = this.pendingQuestions.get(input?.id);
+    if (!entry) {
+      return { ok: false, error: 'Pending question not found or already resolved.' };
+    }
+
+    clearTimeout(entry.timer);
+    this.pendingQuestions.delete(input.id);
+
+    const byDevice = input.byDevice || 'Antigravity Mobile';
+    const record = {
+      ...entry.item,
+      decision: 'allow',
+      reason: `Forwarded to Desktop IDE by ${byDevice}.`,
+      byDevice,
+      resolvedAt: Date.now(),
+    };
+    this._recordHistory(record);
+    this.emit('question_resolved', record);
+    entry.resolve({ decision: 'allow' });
+
+    return { ok: true, resolved: record };
   }
 
   /**

@@ -177,6 +177,7 @@ class SessionSummary {
   final String workspaceHint;
   final String workspaceName;
   final bool isSubagent;
+  final bool hasPendingQuestion;
 
   const SessionSummary({
     required this.id,
@@ -189,9 +190,15 @@ class SessionSummary {
     this.workspaceHint = '',
     this.workspaceName = '',
     this.isSubagent = false,
+    this.hasPendingQuestion = false,
   });
 
-  SessionSummary copyWith({String? status, String? lastActivity, bool? isSubagent}) =>
+  SessionSummary copyWith({
+    String? status,
+    String? lastActivity,
+    bool? isSubagent,
+    bool? hasPendingQuestion,
+  }) =>
       SessionSummary(
         id: id,
         title: title,
@@ -203,6 +210,7 @@ class SessionSummary {
         workspaceHint: workspaceHint,
         workspaceName: workspaceName,
         isSubagent: isSubagent ?? this.isSubagent,
+        hasPendingQuestion: hasPendingQuestion ?? this.hasPendingQuestion,
       );
 
   Map<String, dynamic> toJson() => {
@@ -216,6 +224,7 @@ class SessionSummary {
     'workspaceHint': workspaceHint,
     'workspaceName': workspaceName,
     'isSubagent': isSubagent,
+    'hasPendingQuestion': hasPendingQuestion,
   };
 
   factory SessionSummary.fromJson(Map<String, dynamic> json) {
@@ -236,6 +245,7 @@ class SessionSummary {
       workspaceHint: hint,
       workspaceName: wsName,
       isSubagent: json['isSubagent'] == true,
+      hasPendingQuestion: json['hasPendingQuestion'] == true,
     );
   }
 }
@@ -356,17 +366,74 @@ class PendingAttachment {
   }
 }
 
+class AgentQuestionItem {
+  final String question;
+  final List<String> options;
+  final bool isMultiSelect;
+
+  const AgentQuestionItem({
+    required this.question,
+    required this.options,
+    this.isMultiSelect = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'question': question,
+    'options': options,
+    'isMultiSelect': isMultiSelect,
+  };
+
+  factory AgentQuestionItem.fromJson(Map<String, dynamic> json) => AgentQuestionItem(
+    question: (json['question'] ?? '').toString().trim(),
+    options: (json['options'] as List? ?? const [])
+        .map((e) => e.toString().trim())
+        .where((s) => s.isNotEmpty)
+        .toList(),
+    isMultiSelect: (json['isMultiSelect'] ?? json['is_multi_select']) == true,
+  );
+}
+
+class AgentQuestionPrompt {
+  final List<AgentQuestionItem> questions;
+  final List<String> answers;
+  final bool answered;
+
+  const AgentQuestionPrompt({
+    required this.questions,
+    this.answers = const [],
+    this.answered = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'questions': questions.map((q) => q.toJson()).toList(),
+    'answers': answers,
+    'answered': answered,
+  };
+
+  factory AgentQuestionPrompt.fromJson(Map<String, dynamic> json) => AgentQuestionPrompt(
+    questions: (json['questions'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => AgentQuestionItem.fromJson(Map<String, dynamic>.from(e)))
+        .where((q) => q.question.isNotEmpty)
+        .toList(),
+    answers: (json['answers'] as List? ?? const []).map((e) => e.toString()).toList(),
+    answered: json['answered'] == true,
+  );
+}
+
 class ToolCallInfo {
   final String name;
   final String summary;
   final String? artifactFileName;
   final String? artifactSummary;
+  final AgentQuestionPrompt? questionPrompt;
 
   const ToolCallInfo({
     required this.name,
     required this.summary,
     this.artifactFileName,
     this.artifactSummary,
+    this.questionPrompt,
   });
 
   Map<String, dynamic> toJson() => {
@@ -374,16 +441,24 @@ class ToolCallInfo {
     'summary': summary,
     if (artifactFileName != null) 'artifactFileName': artifactFileName,
     if (artifactSummary != null) 'artifactSummary': artifactSummary,
+    if (questionPrompt != null) 'questionPrompt': questionPrompt!.toJson(),
   };
 
   factory ToolCallInfo.fromJson(Map<String, dynamic> json) {
     final artFile = json['artifactFileName']?.toString().trim();
     final artSum = json['artifactSummary']?.toString().trim();
+    final rawQ = json['questionPrompt'];
+    AgentQuestionPrompt? qPrompt;
+    if (rawQ is Map) {
+      final parsedQ = AgentQuestionPrompt.fromJson(Map<String, dynamic>.from(rawQ));
+      if (parsedQ.questions.isNotEmpty) qPrompt = parsedQ;
+    }
     return ToolCallInfo(
       name: (json['name'] ?? 'tool').toString(),
       summary: (json['summary'] ?? json['name'] ?? 'Tool').toString(),
       artifactFileName: (artFile != null && artFile.isNotEmpty) ? artFile : null,
       artifactSummary: (artSum != null && artSum.isNotEmpty) ? artSum : null,
+      questionPrompt: qPrompt,
     );
   }
 }
@@ -509,6 +584,48 @@ class ApprovalRequest {
       cwd: (json['cwd'] ?? '').toString(),
       createdAtMs: created,
       expiresAtMs: (json['expiresAt'] as num?)?.toInt() ?? (nowMs + 45000),
+    );
+  }
+}
+
+class PendingQuestion {
+  final String id;
+  final String conversationId;
+  final String summary;
+  final List<AgentQuestionItem> questions;
+  final int createdAtMs;
+  final int expiresAtMs;
+
+  const PendingQuestion({
+    required this.id,
+    required this.conversationId,
+    required this.summary,
+    required this.questions,
+    this.createdAtMs = 0,
+    required this.expiresAtMs,
+  });
+
+  int get totalDurationMs =>
+      createdAtMs > 0 ? (expiresAtMs - createdAtMs).clamp(5000, 300000) : 165000;
+
+  factory PendingQuestion.fromJson(Map<String, dynamic> json) {
+    final rawQ = json['questions'];
+    final parsedQ = rawQ is List
+        ? rawQ
+              .whereType<Map>()
+              .map((e) => AgentQuestionItem.fromJson(Map<String, dynamic>.from(e)))
+              .where((q) => q.question.isNotEmpty)
+              .toList()
+        : <AgentQuestionItem>[];
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final created = (json['createdAt'] as num?)?.toInt() ?? nowMs;
+    return PendingQuestion(
+      id: (json['id'] ?? '').toString(),
+      conversationId: (json['conversationId'] ?? '').toString(),
+      summary: (json['summary'] ?? 'Вопрос от агента').toString(),
+      questions: parsedQ,
+      createdAtMs: created,
+      expiresAtMs: (json['expiresAt'] as num?)?.toInt() ?? (nowMs + 165000),
     );
   }
 }

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import 'interactive_question_card.dart';
 import 'markdown_view.dart';
 
 class ChatTimelineEntry {
@@ -22,7 +23,7 @@ List<ChatTimelineEntry> buildChatTimelineEntries(List<AgentStep> visibleSteps) {
     final isPureTool =
         step.role != 'user' &&
         step.content.trim().isEmpty &&
-        step.toolCalls.every((t) => t.artifactFileName == null);
+        step.toolCalls.every((t) => t.artifactFileName == null && t.questionPrompt == null);
     if (isPureTool && out.isNotEmpty && out.last.isPureToolGroup) {
       out.last.steps.add(step);
     } else {
@@ -353,6 +354,7 @@ class _ChatStepCardState extends State<ChatStepCard> {
     final thinkingBlocks = <String>[];
     final regularTools = <ToolCallInfo>[];
     final artifactTools = <String, ToolCallInfo>{};
+    final questionTools = <ToolCallInfo>[];
     for (final s in steps) {
       if (s.thinking.trim().isNotEmpty) {
         thinkingBlocks.add(s.thinking.trim());
@@ -360,6 +362,8 @@ class _ChatStepCardState extends State<ChatStepCard> {
       for (final tc in s.toolCalls) {
         if (tc.artifactFileName != null) {
           artifactTools[tc.artifactFileName!] = tc;
+        } else if (tc.questionPrompt != null) {
+          questionTools.add(tc);
         } else {
           regularTools.add(tc);
         }
@@ -602,6 +606,24 @@ class _ChatStepCardState extends State<ChatStepCard> {
             ],
           ),
         ],
+        for (final qTc in questionTools)
+          if (qTc.questionPrompt!.answered ||
+              !widget.controller.pendingQuestions.any(
+                (q) => q.conversationId == widget.controller.activeConversationId,
+              ))
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: InteractiveQuestionCard(
+                prompt: qTc.questionPrompt!,
+                locallySubmitted: widget.controller.isQuestionStepSubmitted(steps.last.seq),
+                waitingOnDesktop: !qTc.questionPrompt!.answered,
+                fontScale: widget.fontScale,
+                onSubmit: (responses) => widget.controller.submitQuestionAnswers(
+                  stepSeq: steps.last.seq,
+                  responses: responses,
+                ),
+              ),
+            ),
       ],
     );
   }

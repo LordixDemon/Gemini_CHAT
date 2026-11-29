@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:antigravity_remote/main.dart';
 import 'package:antigravity_remote/models/remote_models.dart';
 import 'package:antigravity_remote/services/bridge_controller.dart';
+import 'package:antigravity_remote/widgets/interactive_question_card.dart';
 import 'package:antigravity_remote/widgets/markdown_view.dart';
 import 'package:antigravity_remote/widgets/terminal_view.dart';
 import 'package:flutter/material.dart';
@@ -1192,6 +1193,8 @@ void main() => runApp(const App());
 
     ctrl.dispose();
   });
+
+  testWidgets('InteractiveQuestionCard handles pending multi-select/custom answers and answered history', _pumpInteractiveQuestionTest);
 }
 
 class _FailingOrSlowSocket implements RpcSocketTransport {
@@ -1210,4 +1213,236 @@ class _FailingOrSlowSocket implements RpcSocketTransport {
 
   @override
   Future<void> close() async {}
+}
+
+Future<void> _pumpInteractiveQuestionTest(WidgetTester tester) async {
+  SharedPreferences.setMockInitialValues({});
+  late WidgetFakeSocket sock;
+  final ctrl = BridgeController(
+    httpClient: MockClient((_) async => http.Response('{"ok":true}', 200)),
+    socketFactory: (_) => sock = WidgetFakeSocket(),
+  );
+  await ctrl.init();
+  await ctrl.connectToMachine(
+    const SavedMachine(
+      machineId: 'mach_q',
+      machineName: 'MacStudio.local',
+      lanUrl: 'http://192.168.1.7:7443',
+      cloudflareUrl: '',
+      sessionId: 'mach_q',
+      deviceToken: 'tok_q',
+      lastConnectedAtMs: 1000,
+    ),
+  );
+
+  sock.emit('sessions.list.result', {
+    'sessions': [
+      {
+        'id': 'conv_q',
+        'title': 'Архитектурный опрос',
+        'status': 'idle',
+        'stepCount': 2,
+        'lastActivity': 'Ask user question',
+        'artifactCount': 0,
+        'hasPendingQuestion': true,
+        'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+      },
+    ],
+  });
+
+  await tester.pumpWidget(AntigravityRemoteApp(controller: ctrl));
+  await tester.pumpAndSettle();
+
+  // SessionsView displays "Ждёт ответа" badge and localized activity
+  expect(find.text('Ждёт ответа'), findsOneWidget);
+  expect(find.text('Ждёт ответа на вопросы'), findsOneWidget);
+
+  // Open session and emit pending + answered ask_question steps
+  await tester.tap(find.text('Архитектурный опрос'));
+  await tester.pump();
+  sock.emit('session.detail.result', {
+    'detail': {
+      'summary': {
+        'id': 'conv_q',
+        'title': 'Архитектурный опрос',
+        'status': 'idle',
+        'stepCount': 4,
+        'lastActivity': 'Ask user question',
+        'hasPendingQuestion': true,
+      },
+      'artifacts': const [],
+      'steps': [
+        {
+          'seq': 0,
+          'stepIndex': 0,
+          'role': 'user',
+          'status': 'DONE',
+          'content': 'Помоги выбрать стек',
+          'toolCalls': const [],
+        },
+        {
+          'seq': 1,
+          'stepIndex': 1,
+          'role': 'assistant',
+          'status': 'DONE',
+          'content': 'Первый вопрос уже решён:',
+          'toolCalls': [
+            {
+              'name': 'ask_question',
+              'summary': 'Ask user question',
+              'questionPrompt': {
+                'answered': true,
+                'answers': ['(Recommended) Использовать Dart'],
+                'questions': [
+                  {
+                    'question': 'Какой язык берём?',
+                    'isMultiSelect': false,
+                    'options': ['(Recommended) Использовать Dart', 'Kotlin'],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          'seq': 2,
+          'stepIndex': 2,
+          'role': 'assistant',
+          'status': 'DONE',
+          'content': 'Уточни ещё два пункта:',
+          'toolCalls': [
+            {
+              'name': 'ask_question',
+              'summary': 'Ask user question',
+              'questionPrompt': {
+                'answered': false,
+                'answers': const [],
+                'questions': [
+                  {
+                    'question': 'Где храним кэш?',
+                    'isMultiSelect': false,
+                    'options': ['(Recommended) SQLite', 'JSON файл'],
+                  },
+                  {
+                    'question': 'Какие платформы?',
+                    'isMultiSelect': true,
+                    'options': ['Android', 'iOS'],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  await tester.pumpAndSettle();
+
+  // Wait for step detail render: answered historical ask_question shows "Отвечено",
+  // and unanswered historical ask_question without live hook shows read-only "Ожидает на ПК"
+  await tester.pumpAndSettle();
+  expect(find.text('Ожидает на ПК'), findsOneWidget);
+
+  // Scroll up toward older steps in reverse ListView to verify historical answered ask_question step (seq 1)
+  for (var i = 0; i < 6 && find.text('(Recommended) Использовать Dart').evaluate().isEmpty; i++) {
+    await tester.drag(find.byType(ListView).last, const Offset(0, 260));
+    await tester.pumpAndSettle();
+  }
+  expect(find.text('(Recommended) Использовать Dart'), findsOneWidget);
+
+  // Now push a live intercepted `question.requested` -> floating overlay card appears and submits `question.answer` RPC
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  sock.incoming.add(
+    jsonEncode({
+      'v': 'arp.v1',
+      'type': 'question.requested',
+      'payload': {
+        'id': 'qst_widget_1',
+        'conversationId': 'conv_q',
+        'summary': 'Ask user question',
+        'createdAt': nowMs,
+        'expiresAt': nowMs + 165000,
+        'questions': [
+          {
+            'question': 'Где храним кэш?',
+            'isMultiSelect': false,
+            'options': ['(Recommended) SQLite', 'JSON файл'],
+          },
+          {
+            'question': 'Какие платформы?',
+            'isMultiSelect': true,
+            'options': ['Android', 'iOS'],
+          },
+        ],
+      },
+    }),
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 50));
+
+  final overlayFinder = find.byType(PendingQuestionOverlayCard);
+  expect(overlayFinder, findsOneWidget);
+  expect(
+    find.descendant(of: overlayFinder, matching: find.text('Вопросы от агента (2)')),
+    findsOneWidget,
+  );
+  await tester.ensureVisible(find.text('Выбрать рекомендуемые'));
+  await tester.pump();
+  await tester.tap(find.text('Выбрать рекомендуемые'));
+  await tester.pump();
+  expect(find.text('Отправить ответы (1/2)'), findsOneWidget);
+
+  await tester.ensureVisible(find.text('iOS'));
+  await tester.pump();
+  await tester.tap(find.text('iOS'));
+  await tester.pump();
+  expect(find.text('Отправить ответы (2/2)'), findsOneWidget);
+
+  await tester.ensureVisible(find.text('Свой вариант…').last);
+  await tester.pump();
+  await tester.tap(find.text('Свой вариант…').last);
+  await tester.pump();
+  final customField = find.widgetWithText(TextField, 'Введите свой ответ…');
+  await tester.ensureVisible(customField);
+  await tester.pump();
+  await tester.enterText(customField, 'macOS позже');
+  await tester.pump();
+
+  final submitBtn = find.text('Отправить ответы (2/2)');
+  await tester.ensureVisible(submitBtn);
+  await tester.pump();
+  await tester.tap(submitBtn);
+  await tester.pump();
+
+  final sentAnswer = sock.sent.lastWhere((e) => e['type'] == 'question.answer');
+  expect(sentAnswer['payload']['id'], 'qst_widget_1');
+  expect(sentAnswer['payload']['answers'], ['SQLite', 'iOS, macOS позже']);
+  expect(find.byType(PendingQuestionOverlayCard), findsNothing);
+
+  // Also test "На ПК" button forwards to Desktop via `question.forward_desktop`
+  sock.incoming.add(
+    jsonEncode({
+      'v': 'arp.v1',
+      'type': 'question.requested',
+      'payload': {
+        'id': 'qst_widget_2',
+        'conversationId': 'conv_q',
+        'summary': 'Ask user question',
+        'createdAt': nowMs,
+        'expiresAt': nowMs + 165000,
+        'questions': [
+          {'question': 'Открыть на ПК?', 'isMultiSelect': false, 'options': ['Да']},
+        ],
+      },
+    }),
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 50));
+  expect(find.byType(PendingQuestionOverlayCard), findsOneWidget);
+  await tester.tap(find.text('На ПК'));
+  await tester.pump();
+  final sentFwd = sock.sent.lastWhere((e) => e['type'] == 'question.forward_desktop');
+  expect(sentFwd['payload']['id'], 'qst_widget_2');
+
+  ctrl.dispose();
 }

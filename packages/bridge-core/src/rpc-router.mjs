@@ -199,6 +199,26 @@ export async function dispatchClientRpc(env, ctx, services) {
         ctx.reply(createEnvelope('approval.decide_batch.result', res, reqId));
         break;
       }
+
+      case 'question.answer': {
+        const res = approvals.answerQuestion({
+          id: p.id,
+          answers: p.answers,
+          formattedText: p.formattedText,
+          byDevice: ctx.deviceName,
+        });
+        ctx.reply(createEnvelope('question.answer.result', res, reqId));
+        break;
+      }
+
+      case 'question.forward_desktop': {
+        const res = approvals.forwardQuestionToDesktop({
+          id: p.id,
+          byDevice: ctx.deviceName,
+        });
+        ctx.reply(createEnvelope('question.forward_desktop.result', res, reqId));
+        break;
+      }
       case 'changes.list': {
         const files = changes ? changes.listPending() : [];
         ctx.reply(createEnvelope('changes.list.result', { files }, reqId));

@@ -1359,6 +1359,98 @@ void main() {
     expect(ctrl.activeSteps.where((s) => s.role == 'user').length, 1);
     expect(ctrl.activeSteps.last.isOptimistic, isFalse);
 
+    // Two consecutive optimistic sends with trailing whitespace are consumed 1-to-1
+    ctrl.sendPrompt('первое дело   ');
+    ctrl.sendPrompt('первое дело');
+    expect(ctrl.activeSteps.where((s) => s.isOptimistic).length, 2);
+
+    sock.emitServer('session.detail.result', {
+      'detail': {
+        'summary': {'id': 'conv_dup', 'title': 'Dedup Chat', 'status': 'working', 'stepCount': 3},
+        'steps': [
+          {'seq': 0, 'stepIndex': 0, 'role': 'assistant', 'status': 'DONE', 'content': 'Hi'},
+          {'seq': 1, 'stepIndex': 1, 'role': 'user', 'source': 'mobile', 'status': 'DONE', 'content': 'первая строка\nвторая строка'},
+          {'seq': 2, 'stepIndex': 2, 'role': 'user', 'source': 'mobile', 'status': 'DONE', 'content': 'первое дело'},
+        ],
+        'artifacts': const [],
+      },
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // Only 1 optimistic remains while the 2nd copy has not arrived from server yet
+    expect(ctrl.activeSteps.where((s) => s.isOptimistic).length, 1);
+    expect(ctrl.activeSteps.where((s) => s.role == 'user').length, 3);
+
+    sock.emitServer('session.steps_delta', {
+      'conversationId': 'conv_dup',
+      'steps': [
+        {'seq': 3, 'stepIndex': 3, 'role': 'user', 'source': 'mobile', 'status': 'DONE', 'content': 'первое дело'},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.activeSteps.where((s) => s.isOptimistic), isEmpty);
+    expect(ctrl.activeSteps.where((s) => s.role == 'user').length, 3);
+
+    ctrl.dispose();
+  });
+
+  test('question.requested -> answerPendingQuestion & forwardQuestionToDesktop send live RPCs', () async {
+    SharedPreferences.setMockInitialValues({});
+    late FakeRpcSocketTransport sock;
+    final ctrl = BridgeController(
+      httpClient: MockClient((_) async => http.Response('{"ok":true}', 200)),
+      socketFactory: (uri) => sock = FakeRpcSocketTransport(uri),
+    );
+    await ctrl.init();
+    await ctrl.connectToMachine(
+      const SavedMachine(
+        machineId: 'mach_q',
+        machineName: 'Mac',
+        lanUrl: 'http://192.168.1.7:7443',
+        cloudflareUrl: '',
+        sessionId: 'mach_q',
+        deviceToken: 'tok_q',
+        lastConnectedAtMs: 1000,
+      ),
+    );
+
+    sock.emitServer('question.requested', {
+      'id': 'qst_live_1',
+      'conversationId': 'conv_q',
+      'summary': 'Ask user question',
+      'createdAt': 1700000000000,
+      'expiresAt': 1700000165000,
+      'questions': [
+        {'question': 'Берём SQLite?', 'options': ['Да', 'Нет'], 'isMultiSelect': false},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.pendingQuestions.length, 1);
+    expect(ctrl.pendingQuestions.first.id, 'qst_live_1');
+
+    ctrl.answerPendingQuestion('qst_live_1', const [
+      (question: 'Берём SQLite?', selectedOptions: ['Да'], customAnswer: ''),
+    ]);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.pendingQuestions, isEmpty);
+    final answerRpc = sock.sentEnvelopes.lastWhere((e) => e['type'] == 'question.answer');
+    expect(answerRpc['payload']['id'], 'qst_live_1');
+    expect(answerRpc['payload']['answers'], ['Да']);
+
+    sock.emitServer('question.requested', {
+      'id': 'qst_live_2',
+      'conversationId': 'conv_q',
+      'summary': 'Ask user question',
+      'questions': [
+        {'question': 'Продолжить на ПК?', 'options': ['Ок'], 'isMultiSelect': false},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    ctrl.forwardQuestionToDesktop('qst_live_2');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(ctrl.pendingQuestions, isEmpty);
+    final fwdRpc = sock.sentEnvelopes.lastWhere((e) => e['type'] == 'question.forward_desktop');
+    expect(fwdRpc['payload']['id'], 'qst_live_2');
+
     ctrl.dispose();
   });
 }

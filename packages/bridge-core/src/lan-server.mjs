@@ -118,6 +118,7 @@ export class BridgeServer extends EventEmitter {
     };
 
     this.lanPeers = new Set(); // Set<WsPeer>
+    this._lastMobileSeenAtMs = 0;
     this.wsHeartbeatIntervalMs = opts.wsHeartbeatIntervalMs ?? 25_000;
     this.wsIdleTimeoutMs = opts.wsIdleTimeoutMs ?? 55_000;
     this._wsHeartbeatTimer = null;
@@ -145,6 +146,24 @@ export class BridgeServer extends EventEmitter {
       getMode: () => this.auth.getSettings().approvalMode || 'ask-mobile',
       hasActiveMobileClients: () =>
         this.lanPeers.size > 0 || this.cloudflare.hasConnectedEdgeMobiles(),
+      hasRecentMobileClients: () =>
+        this.lanPeers.size > 0 ||
+        this.cloudflare.hasConnectedEdgeMobiles() ||
+        Date.now() - this._lastMobileSeenAtMs <= 30_000,
+      getFallbackQuestions: ({ conversationId }) => {
+        if (!conversationId || conversationId === 'global') return [];
+        this.brain.scanNow(false);
+        const detail = this.brain.getSessionDetail(conversationId, 15);
+        const steps = detail?.steps || [];
+        for (let i = steps.length - 1; i >= 0; i--) {
+          for (const tc of steps[i].toolCalls || []) {
+            if (tc?.questionPrompt?.questions?.length > 0 && !tc.questionPrompt.answered) {
+              return tc.questionPrompt.questions;
+            }
+          }
+        }
+        return [];
+      },
       defaultTimeoutMs: opts.approvalTimeoutMs || 50_000,
       changeTracker: this.changes,
       getDefaultWorkspace: () => this.driver.defaultWorkspace,
@@ -249,6 +268,16 @@ export class BridgeServer extends EventEmitter {
       this.emit('status_changed', this.getControlStatus());
     });
 
+    this.approvals.on('question_requested', (item) => {
+      this.broadcast(createEnvelope('question.requested', item));
+      this.emit('status_changed', this.getControlStatus());
+    });
+
+    this.approvals.on('question_resolved', (res) => {
+      this.broadcast(createEnvelope('question.resolved', res));
+      this.emit('status_changed', this.getControlStatus());
+    });
+
     this.changes.on('changes_updated', (files) => {
       this.broadcast(createEnvelope('changes.updated', { files }));
       this.emit('status_changed', this.getControlStatus());
@@ -259,6 +288,7 @@ export class BridgeServer extends EventEmitter {
     });
 
     this.cloudflare.on('edge_message', (env) => {
+      this._lastMobileSeenAtMs = Date.now();
       void dispatchClientRpc(
         env,
         {
@@ -441,6 +471,7 @@ export class BridgeServer extends EventEmitter {
       },
       pairedDevices: this.auth.listDevices(),
       pendingApprovals: this.approvals.listPending(),
+      pendingQuestions: this.approvals.listPendingQuestions(),
       pendingChanges: this.changes.listPending(),
       registeredHosts: this.driver.getRegisteredHostsSummary(),
       lastTaskCompletedAt: this.lastTaskCompletedAt,
@@ -465,6 +496,7 @@ export class BridgeServer extends EventEmitter {
       workspaces: this.driver.listWorkspaces(sessions),
       activeWorkspace: this.driver.defaultWorkspace,
       pendingApprovals: this.approvals.listPending(),
+      pendingQuestions: this.approvals.listPendingQuestions(),
       pendingChanges: this.changes.listPending(),
     };
   }
@@ -743,6 +775,7 @@ export class BridgeServer extends EventEmitter {
       if (!peer) return;
 
       this.lanPeers.add(peer);
+      this._lastMobileSeenAtMs = Date.now();
       this.emit('status_changed', this.getControlStatus());
 
       peer.sendJson(
@@ -755,6 +788,7 @@ export class BridgeServer extends EventEmitter {
       this.broadcast(createEnvelope('devices.updated', { devices: this.getConnectedDevicesSummary() }));
 
       peer.on('message', (rawText) => {
+        this._lastMobileSeenAtMs = Date.now();
         const env = parseEnvelope(rawText);
         if (!env) return;
         void dispatchClientRpc(
@@ -769,6 +803,7 @@ export class BridgeServer extends EventEmitter {
       });
 
       peer.on('close', () => {
+        this._lastMobileSeenAtMs = Date.now();
         this.lanPeers.delete(peer);
         this.emit('status_changed', this.getControlStatus());
         this.broadcast(createEnvelope('devices.updated', { devices: this.getConnectedDevicesSummary() }));

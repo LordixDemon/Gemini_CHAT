@@ -12,6 +12,28 @@ import {
   summarizeToolCall,
 } from '@agy-remote/protocol';
 
+const MAX_SESSION_STATE_ENTRIES = 500;
+
+function addCappedSet(set, value, max = MAX_SESSION_STATE_ENTRIES) {
+  if (set.has(value)) {
+    set.delete(value);
+  } else if (set.size >= max) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function setCappedMap(map, key, value, max = MAX_SESSION_STATE_ENTRIES) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 export class ApprovalGate extends EventEmitter {
   /**
    * @param {{
@@ -37,10 +59,53 @@ export class ApprovalGate extends EventEmitter {
     this.pendingQuestions = new Map(); // id -> { item, resolve, timer }
     this.history = [];
     this.sessionAllowRules = new Set(); // `${conversationId}:${toolName}`
+    this.sessionApprovalModes = new Map(); // conversationId -> mode
     this.turboConversations = new Set(); // conversationId
     this._pendingTurboNewUntilMs = 0;
     this._knownNonTurboIds = new Set();
     this.stoppedConversations = new Map(); // convId ('*' for all) -> expiresAtMs
+  }
+
+  /**
+   * Sets or clears a per-conversation approval mode override (`observe` | `ask-mobile` | `auto-safe` | `turbo`).
+   */
+  setSessionApprovalMode(conversationId = '', mode = '') {
+    const cleanConv = String(conversationId || '').trim();
+    const cleanMode = String(mode || '').trim();
+    if (!cleanConv) return { ok: false, error: 'conversationId is required' };
+    if (!cleanMode || cleanMode === 'default') {
+      this.sessionApprovalModes.delete(cleanConv);
+      this.turboConversations.delete(cleanConv);
+      return { ok: true, conversationId: cleanConv, mode: '' };
+    }
+    setCappedMap(this.sessionApprovalModes, cleanConv, cleanMode);
+    if (cleanMode === 'turbo') {
+      addCappedSet(this.turboConversations, cleanConv);
+    } else {
+      this.turboConversations.delete(cleanConv);
+    }
+    return { ok: true, conversationId: cleanConv, mode: cleanMode };
+  }
+
+  getSessionApprovalMode(conversationId = '') {
+    const clean = String(conversationId || '').trim();
+    if (!clean) return '';
+    if (this.sessionApprovalModes.has(clean)) {
+      return this.sessionApprovalModes.get(clean);
+    }
+    if (this.turboConversations.has(clean)) return 'turbo';
+    return '';
+  }
+
+  listSessionApprovalModes() {
+    const out = {};
+    for (const convId of this.turboConversations) {
+      out[convId] = 'turbo';
+    }
+    for (const [convId, mode] of this.sessionApprovalModes.entries()) {
+      out[convId] = mode;
+    }
+    return out;
   }
 
   /**
@@ -49,7 +114,7 @@ export class ApprovalGate extends EventEmitter {
   markConversationTurbo(conversationId = '') {
     const clean = String(conversationId || '').trim();
     if (clean) {
-      this.turboConversations.add(clean);
+      addCappedSet(this.turboConversations, clean);
       this._knownNonTurboIds.delete(clean);
     }
   }
@@ -60,11 +125,15 @@ export class ApprovalGate extends EventEmitter {
    */
   armPendingTurboNewSession(ttlMs = 30_000, existingConvIds = []) {
     this._pendingTurboNewUntilMs = Date.now() + ttlMs;
-    this._knownNonTurboIds = new Set(
-      Array.isArray(existingConvIds)
-        ? existingConvIds.map((id) => String(id || '').trim()).filter((id) => id && !this.turboConversations.has(id))
-        : [],
-    );
+    this._knownNonTurboIds = new Set();
+    if (Array.isArray(existingConvIds)) {
+      for (const rawId of existingConvIds) {
+        const id = String(rawId || '').trim();
+        if (id && !this.turboConversations.has(id)) {
+          addCappedSet(this._knownNonTurboIds, id);
+        }
+      }
+    }
   }
 
   /**
@@ -73,7 +142,13 @@ export class ApprovalGate extends EventEmitter {
    */
   requestStop(conversationId = '', byDevice = 'Antigravity Mobile') {
     const key = conversationId && conversationId.trim() ? conversationId.trim() : '*';
-    this.stoppedConversations.set(key, Date.now() + 15 * 60_000);
+    const now = Date.now();
+    for (const [k, exp] of this.stoppedConversations.entries()) {
+      if (exp <= now) {
+        this.stoppedConversations.delete(k);
+      }
+    }
+    this.stoppedConversations.set(key, now + 15 * 60_000);
 
     const matchingIds = [];
     for (const [id, entry] of this.pending.entries()) {
@@ -159,11 +234,12 @@ export class ApprovalGate extends EventEmitter {
    *   `{ decision: 'allow' | 'deny' | 'ask', reason?: string }`
    */
   async evaluateHook(hookPayload = {}, timeoutMs = undefined) {
-    const mode = this.getMode() || 'ask-mobile';
     const tc = hookPayload.toolCall || {};
     const toolName = tc.name || 'unknown_tool';
     const args = cleanArgsObject(tc.args);
     const conversationId = hookPayload.conversationId || 'global';
+    const sessionModeOverride = this.sessionApprovalModes.get(conversationId) || '';
+    const mode = sessionModeOverride || this.getMode() || 'ask-mobile';
     const summary = summarizeToolCall({ name: toolName, args });
 
     // 0. Mobile Stop/Interrupt latch: immediately abort tool execution so the agent halts its loop cleanly!
@@ -277,7 +353,7 @@ export class ApprovalGate extends EventEmitter {
       conversationId !== 'global' &&
       !this._knownNonTurboIds.has(conversationId);
     if (isPendingNewTurbo) {
-      this.turboConversations.add(conversationId);
+      addCappedSet(this.turboConversations, conversationId);
     }
     if (mode === 'turbo' || this.turboConversations.has(conversationId)) {
       this._recordHistory({ toolName, summary, conversationId, decision: 'allow (turbo)' });
@@ -328,7 +404,7 @@ export class ApprovalGate extends EventEmitter {
       args,
       cwd: hookPayload.cwd || (hookPayload.workspacePaths && hookPayload.workspacePaths[0]) || '',
       createdAt: now,
-      expiresAt: now + timeoutMs,
+      expiresAt: now + effectiveTimeoutMs,
     };
 
     return new Promise((resolve) => {
@@ -435,7 +511,7 @@ export class ApprovalGate extends EventEmitter {
     if (input.decision === 'allow' || input.decision === 'allow_session') {
       hookDecision = 'allow';
       if (input.decision === 'allow_session') {
-        this.sessionAllowRules.add(`${entry.item.conversationId}:${entry.item.toolName}`);
+        addCappedSet(this.sessionAllowRules, `${entry.item.conversationId}:${entry.item.toolName}`);
       }
       reason = reason || `Approved remotely via ${input.byDevice || 'Antigravity Mobile'}.`;
     } else if (input.decision === 'deny') {

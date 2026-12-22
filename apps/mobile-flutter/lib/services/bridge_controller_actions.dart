@@ -379,6 +379,7 @@ extension BridgeControllerActions on BridgeController {
         optimisticSeq: nextOptimisticSeq,
         model: selectedModel,
         turbo: newChatTurbo,
+        peerId: newChatPeerId,
       );
       _pendingPrompts.add(pending);
       _emitChange();
@@ -482,6 +483,218 @@ extension BridgeControllerActions on BridgeController {
   }
 
   void refreshModels() => sendRpc('models.list', {'refresh': true});
+
+  String effectiveApprovalModeFor([String? convId]) {
+    final target = (convId ?? activeConversationId ?? '').trim();
+    if (target.isNotEmpty && sessionApprovalModes.containsKey(target)) {
+      return sessionApprovalModes[target]!;
+    }
+    return approvalMode;
+  }
+
+  void setSessionApprovalMode(String conversationId, String mode) {
+    final cleanConv = conversationId.trim();
+    final cleanMode = mode.trim();
+    if (cleanConv.isEmpty) return;
+    if (cleanMode.isEmpty || cleanMode == 'default') {
+      sessionApprovalModes = Map<String, String>.from(sessionApprovalModes)..remove(cleanConv);
+    } else if (BridgeController.validApprovalModes.contains(cleanMode)) {
+      sessionApprovalModes = Map<String, String>.from(sessionApprovalModes)
+        ..[cleanConv] = cleanMode;
+    } else {
+      return;
+    }
+    _emitChange();
+    sendRpc('session.set_approval_mode', {
+      'conversationId': cleanConv,
+      'mode': cleanMode.isEmpty ? 'default' : cleanMode,
+    });
+  }
+
+  void searchWorkspaceFiles(String query) {
+    searchingMentions = true;
+    _emitChange();
+    sendRpc('workspace.search_files', {
+      'query': query.trim(),
+      'workspace': activeWorkspace,
+      'limit': 25,
+    });
+  }
+
+  void clearMentionSuggestions() {
+    if (mentionSuggestions.isEmpty && !searchingMentions) return;
+    mentionSuggestions = [];
+    searchingMentions = false;
+    _emitChange();
+  }
+
+  void refreshQueue([String? conversationId]) {
+    sendRpc('queue.list', {'conversationId': (conversationId ?? '').trim()});
+  }
+
+  int get totalQueuedCount {
+    final remoteIds = bridgeQueuedMessages.map((q) => q.id).toSet();
+    final localOnly = _pendingPrompts.where((p) => !remoteIds.contains(p.reqId)).length;
+    return bridgeQueuedMessages.length + localOnly;
+  }
+
+  List<PendingOutboundPrompt> get pendingOutboundPrompts => List.unmodifiable(_pendingPrompts);
+
+  void updateLocalPendingPrompt(String reqId, String nextPrompt) {
+    final clean = nextPrompt.trim();
+    if (clean.isEmpty) return;
+    final idx = _pendingPrompts.indexWhere((p) => p.reqId == reqId);
+    if (idx == -1) return;
+    final prev = _pendingPrompts[idx];
+    final seq = prev.optimisticSeq;
+    final updated = PendingOutboundPrompt(
+      reqId: prev.reqId,
+      conversationId: prev.conversationId,
+      prompt: clean,
+      workspace: prev.workspace,
+      model: prev.model,
+      turbo: prev.turbo,
+      optimisticSeq: seq,
+    )..sentOnCurrentSocket = prev.sentOnCurrentSocket;
+    _pendingPrompts[idx] = updated;
+    activeSteps = activeSteps
+        .map((s) => (s.isOptimistic && s.seq == seq) ? s.copyWith(content: clean) : s)
+        .toList();
+    _emitChange();
+  }
+
+  void cancelLocalPendingPrompt(String reqId) {
+    final idx = _pendingPrompts.indexWhere((p) => p.reqId == reqId);
+    if (idx == -1) return;
+    final removed = _pendingPrompts.removeAt(idx);
+    removed.ackTimer?.cancel();
+    activeSteps = activeSteps
+        .where((s) => !(s.isOptimistic && s.seq == removed.optimisticSeq))
+        .toList();
+    _emitChange();
+  }
+
+  void updateBridgeQueuedPrompt(String id, String nextPrompt) {
+    final clean = nextPrompt.trim();
+    if (id.isEmpty || clean.isEmpty) return;
+    sendRpc('queue.update', {'id': id, 'prompt': clean});
+  }
+
+  void cancelBridgeQueuedPrompt(String id) {
+    if (id.isEmpty) return;
+    sendRpc('queue.cancel', {'id': id});
+  }
+
+  void refreshSubagents([String? parentConvId]) {
+    loadingSubagents = true;
+    _emitChange();
+    sendRpc('session.subagents', {'conversationId': parentConvId ?? activeConversationId ?? ''});
+  }
+
+  void openSubagentInspector(String subagentId) {
+    final clean = subagentId.trim();
+    if (clean.isEmpty) return;
+    inspectingSubagentId = clean;
+    inspectingSubagentSteps = [];
+    loadingSubagentDetail = true;
+    _emitChange();
+    final reqId = 'sub_${DateTime.now().microsecondsSinceEpoch}_${++_outboundSeq}';
+    _subagentDetailReqIds.add(reqId);
+    sendRpc('session.detail', {'conversationId': clean, 'maxSteps': 150}, reqId: reqId);
+  }
+
+  void closeSubagentInspector() {
+    inspectingSubagentId = null;
+    inspectingSubagentSteps = [];
+    loadingSubagentDetail = false;
+    _emitChange();
+  }
+
+  void refreshSchedules() {
+    loadingSchedules = true;
+    _emitChange();
+    sendRpc('schedules.list', const {});
+  }
+
+  void createSchedule({
+    required String name,
+    required String prompt,
+    int intervalMinutes = 60,
+    String cronExpr = '',
+    bool turbo = true,
+  }) {
+    sendRpc('schedules.create', {
+      'name': name.trim(),
+      'prompt': prompt.trim(),
+      'workspace': activeWorkspace,
+      'intervalMinutes': intervalMinutes,
+      'cronExpr': cronExpr.trim(),
+      'model': effectiveActiveModel,
+      'turbo': turbo,
+    });
+  }
+
+  void toggleSchedule(String id, bool enabled) {
+    sendRpc('schedules.toggle', {'id': id, 'enabled': enabled});
+  }
+
+  void deleteSchedule(String id) {
+    sendRpc('schedules.delete', {'id': id});
+  }
+
+  void runScheduleNow(String id) {
+    sendRpc('schedules.run', {'id': id});
+  }
+
+  void refreshHostTelemetry() {
+    loadingTelemetry = true;
+    _emitChange();
+    sendRpc('host.telemetry', const {});
+  }
+
+  void refreshAgentEnvironment() {
+    loadingEnvironment = true;
+    _emitChange();
+    sendRpc('env.list', {'workspace': activeWorkspace});
+  }
+
+  static List<int>? buildWolMagicPacket(String macAddress) {
+    final cleanHex = macAddress.trim().replaceAll(RegExp(r'[^0-9a-fA-F]'), '');
+    if (cleanHex.length != 12) return null;
+    final macBytes = List<int>.generate(
+      6,
+      (i) => int.parse(cleanHex.substring(i * 2, i * 2 + 2), radix: 16),
+    );
+    return <int>[
+      ...List<int>.filled(6, 0xFF),
+      for (var i = 0; i < 16; i++) ...macBytes,
+    ];
+  }
+
+  Future<bool> wakeMachine(SavedMachine machine) async {
+    final mac = machine.macAddress.trim();
+    final packet = buildWolMagicPacket(mac);
+    if (packet == null) return false;
+    if (!kIsWeb) {
+      try {
+        final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        sock.broadcastEnabled = true;
+        sock.send(packet, InternetAddress('255.255.255.255'), 9);
+        final hostIp = Uri.tryParse(machine.lanUrl)?.host ?? '';
+        final octets = hostIp.split('.');
+        if (octets.length == 4 && int.tryParse(octets[3]) != null) {
+          sock.send(packet, InternetAddress('${octets[0]}.${octets[1]}.${octets[2]}.255'), 9);
+        }
+        sock.close();
+        return true;
+      } catch (_) {}
+    }
+    if (phase == ConnectionPhase.connected) {
+      sendRpc('host.wol', {'mac': mac});
+      return true;
+    }
+    return false;
+  }
 
   void decideApproval(String id, String decision) {
     sendRpc('approval.decide', {'id': id, 'decision': decision});
@@ -644,7 +857,138 @@ extension BridgeControllerActions on BridgeController {
     return _cache.loadArtifactMarkdown(conv, fileName);
   }
 
+  /// Fetches remote image bytes via fast LAN HTTP GET when on LAN, and falls back
+  /// seamlessly to chunked WebSocket RPC (`session.image`) over Cloudflare Edge.
+  Future<Uint8List?> fetchImageBytes(String rawPath, {String? conversationId}) {
+    final cleanPath = rawPath.trim();
+    if (cleanPath.isEmpty) return Future.value(null);
+    final convId = (conversationId ?? activeConversationId ?? '').trim();
+    final machineKey = activeMachine?.machineId ?? 'default';
+    final cacheKey = '$machineKey|$convId|$cleanPath';
+
+    final cached = _imageMemoryCache[cacheKey];
+    if (cached != null) {
+      // Touch LRU position
+      _imageMemoryCache.remove(cacheKey);
+      _imageMemoryCache[cacheKey] = cached;
+      return Future.value(cached);
+    }
+
+    final existing = _imageInFlight[cacheKey];
+    if (existing != null) return existing;
+
+    final future = _fetchImageBytesImpl(cleanPath, convId, cacheKey);
+    _imageInFlight[cacheKey] = future;
+    future.whenComplete(() {
+      if (identical(_imageInFlight[cacheKey], future)) {
+        _imageInFlight.remove(cacheKey);
+      }
+    });
+    return future;
+  }
+
+  Future<Uint8List?> _fetchImageBytesImpl(
+    String cleanPath,
+    String convId,
+    String cacheKey,
+  ) async {
+    Uint8List? bytes;
+
+    // 1. Fast binary HTTP path when connected via LAN
+    final machine = activeMachine;
+    final lanUrl = machine?.lanUrl.trim() ?? '';
+    final token = machine?.deviceToken.trim() ?? '';
+    if (activeTransport == 'LAN' && lanUrl.isNotEmpty && token.isNotEmpty) {
+      try {
+        final baseUri = Uri.parse(lanUrl);
+        final imgUri = baseUri.replace(
+          path: '/api/mobile/image',
+          queryParameters: {
+            'path': cleanPath,
+            if (convId.isNotEmpty) 'conversationId': convId,
+          },
+        );
+        final res = await _httpClient
+            .get(imgUri, headers: {'Authorization': 'Bearer $token'})
+            .timeout(const Duration(seconds: 12));
+        if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+          bytes = res.bodyBytes;
+        }
+      } catch (_) {
+        // Fall through to chunked WebSocket RPC below
+      }
+    }
+
+    // 2. Chunked WebSocket RPC path (works through Cloudflare Edge DO & LAN WS)
+    if (bytes == null && _socket != null && phase == ConnectionPhase.connected) {
+      try {
+        final builder = BytesBuilder(copy: false);
+        var chunkIndex = 0;
+        var totalChunks = 1;
+        while (chunkIndex < totalChunks) {
+          final reqId = 'img_${DateTime.now().microsecondsSinceEpoch}_${++_outboundSeq}';
+          final completer = Completer<Map<String, dynamic>?>();
+          _imageWaiters[reqId] = completer;
+          sendRpc('session.image', {
+            'path': cleanPath,
+            if (convId.isNotEmpty) 'conversationId': convId,
+            'chunkIndex': chunkIndex,
+          }, reqId: reqId);
+          final chunkRes = await completer.future.timeout(
+            const Duration(seconds: 15),
+            onTimeout: () {
+              _imageWaiters.remove(reqId);
+              return null;
+            },
+          );
+          if (chunkRes == null || chunkRes['ok'] != true) {
+            bytes = null;
+            break;
+          }
+          totalChunks = ((chunkRes['totalChunks'] as num?)?.toInt() ?? 1).clamp(1, 512);
+          final b64 = (chunkRes['base64Data'] ?? '').toString();
+          if (b64.isNotEmpty) {
+            builder.add(base64Decode(b64));
+          }
+          chunkIndex++;
+          if (chunkIndex >= totalChunks) {
+            final assembled = builder.takeBytes();
+            if (assembled.isNotEmpty) bytes = assembled;
+          }
+        }
+      } catch (_) {
+        bytes = null;
+      }
+    }
+
+    if (bytes != null && bytes.isNotEmpty) {
+      _storeImageCache(cacheKey, bytes);
+    }
+    return bytes;
+  }
+
+  void _storeImageCache(String cacheKey, Uint8List bytes) {
+    _imageMemoryCache.remove(cacheKey);
+    _imageMemoryCache[cacheKey] = bytes;
+    const maxItems = 40;
+    const maxTotalBytes = 48 * 1024 * 1024;
+    var totalBytes = _imageMemoryCache.values.fold<int>(0, (sum, b) => sum + b.length);
+    while (_imageMemoryCache.length > maxItems ||
+        (totalBytes > maxTotalBytes && _imageMemoryCache.length > 1)) {
+      final oldestKey = _imageMemoryCache.keys.first;
+      final removed = _imageMemoryCache.remove(oldestKey);
+      if (removed != null) totalBytes -= removed.length;
+    }
+  }
+
   void requestDevicesList() => sendRpc('devices.list', const {});
+
+  void setNewChatPeerId(String peerId) {
+    final clean = peerId.trim();
+    if (newChatPeerId == clean) return;
+    newChatPeerId = clean;
+    _emitChange();
+  }
 
   void revokePairedDevice(String deviceId) {
     final cleanId = deviceId.trim();

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "antigravity-remote-lan": {
+      "command": "node",
+      "type": "stdio",
+      "args": [
+        "mcp/remote-bridge-mcp.mjs"
+      ]
+    }
+  }
+}

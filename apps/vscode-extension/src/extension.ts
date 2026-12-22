@@ -12,6 +12,7 @@ import { startOrAttachBridge } from '@agy-remote/bridge-core';
 let bridgeHandle: BridgeHandle | undefined;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let webviewManager: RemoteWebviewManager | undefined;
+let healthTimer: NodeJS.Timeout | undefined;
 let lastAcceptedTaskAt = 0;
 let lastHandledStopAt = 0;
 
@@ -142,6 +143,38 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         void webviewManager?.refreshAll(st);
       });
     }
+
+    // Auto-revive if an external host Bridge process stops or restarts while this IDE window stays open
+    let reviving = false;
+    healthTimer = setInterval(async () => {
+      if (reviving || !bridgeHandle) return;
+      reviving = true;
+      try {
+        await bridgeHandle.client.getControlStatus();
+      } catch {
+        try {
+          const nextHandle = (await startOrAttachBridge({
+            port,
+            defaultWorkspace: workspaceRoot,
+            webClientDir,
+          })) as BridgeHandle;
+          bridgeHandle = nextHandle;
+          handleBridgeStatus(nextHandle.initialStatus);
+          if (nextHandle.server) {
+            nextHandle.server.on('status_changed', (st: BridgeControlStatus) => {
+              handleBridgeStatus(st);
+              void webviewManager?.refreshAll(st);
+            });
+          }
+          await webviewManager?.refreshAll(nextHandle.initialStatus);
+        } catch {
+          // Retry on next interval
+        }
+      } finally {
+        reviving = false;
+      }
+    }, 5000);
+    healthTimer.unref?.();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     statusBarItem.text = '$(error) AGY Remote Offline';
@@ -159,6 +192,10 @@ function updateStatusBar(st: BridgeControlStatus): void {
 }
 
 export async function deactivate(): Promise<void> {
+  if (healthTimer) {
+    clearInterval(healthTimer);
+    healthTimer = undefined;
+  }
   webviewManager?.dispose();
   if (bridgeHandle?.server) {
     await bridgeHandle.server.stop();

@@ -43,6 +43,7 @@ class MainActivity : FlutterActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingInitialShare: Map<String, Any?>? = null
     private var methodChannel: MethodChannel? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -94,10 +95,16 @@ class MainActivity : FlutterActivity() {
                     val url = call.argument<String>("url")?.trim() ?: ""
                     result.success(openExternalHttpUrl(url))
                 }
+                "consumeInitialShare" -> {
+                    val snapshot = pendingInitialShare
+                    pendingInitialShare = null
+                    result.success(snapshot)
+                }
                 else -> result.notImplemented()
             }
         }
         registerNetworkWakeCallback()
+        captureShareIntent(intent, deliverImmediately = false)
     }
 
     private fun hasNotificationPermission(): Boolean {
@@ -227,6 +234,104 @@ class MainActivity : FlutterActivity() {
                 } catch (_: Exception) {}
             }
         }
+        captureShareIntent(intent, deliverImmediately = true)
+    }
+
+    private fun captureShareIntent(incoming: Intent?, deliverImmediately: Boolean) {
+        if (incoming == null) return
+        val action = incoming.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val sharedText = (incoming.getStringExtra(Intent.EXTRA_TEXT)
+            ?: incoming.getStringExtra(Intent.EXTRA_SUBJECT)
+            ?: "").trim()
+
+        val uris = mutableListOf<Uri>()
+        @Suppress("DEPRECATION")
+        if (action == Intent.ACTION_SEND) {
+            val single: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                incoming.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else {
+            val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (list != null) uris.addAll(list)
+        }
+
+        if (sharedText.isEmpty() && uris.isEmpty()) return
+
+        ioExecutor.execute {
+            val files = mutableListOf<Map<String, Any>>()
+            for (u in uris.take(6)) {
+                try {
+                    files.add(readUriPayload(u))
+                } catch (_: Exception) {}
+            }
+            val payload = mapOf<String, Any?>(
+                "text" to sharedText,
+                "files" to files,
+            )
+            if (deliverImmediately) {
+                mainHandler.post {
+                    try {
+                        methodChannel?.invokeMethod("onSharedContent", payload)
+                    } catch (_: Exception) {}
+                }
+            } else {
+                pendingInitialShare = payload
+            }
+        }
+    }
+
+    private fun readUriPayload(uri: Uri): Map<String, Any> {
+        val resolver = applicationContext.contentResolver
+        var displayName = "attachment.bin"
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx) ?: displayName
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val reportedSize = cursor.getLong(sizeIdx)
+                        if (reportedSize > MAX_UPLOAD_BYTES) {
+                            throw IllegalArgumentException("Файл превышает лимит 20 МБ")
+                        }
+                    }
+                }
+            }
+
+        val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+        val out = ByteArrayOutputStream()
+        resolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_UPLOAD_BYTES) {
+                    throw IllegalArgumentException("Файл превышает лимит 20 МБ")
+                }
+                out.write(buf, 0, read)
+            }
+        } ?: throw IllegalStateException("Не удалось прочитать выбранный файл")
+
+        val bytes = out.toByteArray()
+        return mapOf(
+            "fileName" to displayName,
+            "mimeType" to mimeType,
+            "bytes" to bytes,
+            "sizeBytes" to bytes.size,
+        )
     }
 
     private fun registerNetworkWakeCallback() {
@@ -306,48 +411,7 @@ class MainActivity : FlutterActivity() {
 
         ioExecutor.execute {
             try {
-                val resolver = applicationContext.contentResolver
-                var displayName = "attachment.bin"
-                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                                displayName = cursor.getString(nameIdx) ?: displayName
-                            }
-                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                                val reportedSize = cursor.getLong(sizeIdx)
-                                if (reportedSize > MAX_UPLOAD_BYTES) {
-                                    throw IllegalArgumentException("Файл превышает лимит 20 МБ")
-                                }
-                            }
-                        }
-                    }
-
-                val mimeType = resolver.getType(uri) ?: "application/octet-stream"
-                val out = ByteArrayOutputStream()
-                resolver.openInputStream(uri)?.use { input ->
-                    val buf = ByteArray(16 * 1024)
-                    var total = 0
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        total += read
-                        if (total > MAX_UPLOAD_BYTES) {
-                            throw IllegalArgumentException("Файл превышает лимит 20 МБ")
-                        }
-                        out.write(buf, 0, read)
-                    }
-                } ?: throw IllegalStateException("Не удалось прочитать выбранный файл")
-
-                val bytes = out.toByteArray()
-                val payload = mapOf(
-                    "fileName" to displayName,
-                    "mimeType" to mimeType,
-                    "bytes" to bytes,
-                    "sizeBytes" to bytes.size,
-                )
+                val payload = readUriPayload(uri)
                 mainHandler.post { callback.success(payload) }
             } catch (e: Exception) {
                 mainHandler.post {

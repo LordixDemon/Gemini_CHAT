@@ -53,6 +53,7 @@ class PendingOutboundPrompt {
   final int? optimisticSeq;
   final String model;
   final bool turbo;
+  final String peerId;
   bool sentOnCurrentSocket = false;
   Timer? ackTimer;
 
@@ -64,5 +65,6 @@ class PendingOutboundPrompt {
     required this.optimisticSeq,
     this.model = '',
     this.turbo = true,
+    this.peerId = '',
   });
 }

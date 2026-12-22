@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 8 * 1024 * 1024; // 8 MiB incoming client->server cap (server->client is unbounded 64-bit)
+const MAX_OUTBOUND_BUFFER_BYTES = 16 * 1024 * 1024;
 
 export class WsPeer extends EventEmitter {
   /**
@@ -22,23 +23,33 @@ export class WsPeer extends EventEmitter {
     this._buf = Buffer.alloc(0);
     this._fragments = [];
     this._fragmentOpcode = 0;
+    this._closeTimer = null;
+    this._destroyTimer = null;
     this.lastPongAt = Date.now();
     this.lastActivityAt = Date.now();
 
     socket.setNoDelay?.(true);
     socket.setKeepAlive?.(true, 10_000);
     socket.on('data', (chunk) => this._onData(chunk));
-    socket.on('close', () => this._markClosed(1006, 'socket_closed'));
+    socket.on('close', () => {
+      if (this._destroyTimer) {
+        clearTimeout(this._destroyTimer);
+        this._destroyTimer = null;
+      }
+      this._markClosed(1006, 'socket_closed');
+    });
     socket.on('end', () => {
       try {
         socket.end();
       } catch {}
-      const destroyTimer = setTimeout(() => {
+      if (this._destroyTimer) clearTimeout(this._destroyTimer);
+      this._destroyTimer = setTimeout(() => {
+        this._destroyTimer = null;
         try {
           socket.destroy();
         } catch {}
       }, 150);
-      destroyTimer.unref?.();
+      this._destroyTimer.unref?.();
       this._markClosed(1000, 'socket_end');
     });
     socket.on('error', (err) => {
@@ -72,17 +83,23 @@ export class WsPeer extends EventEmitter {
     payload.writeUInt16BE(code, 0);
     reasonBuf.copy(payload, 2);
     this._writeFrame(0x8, payload);
-    const closeTimer = setTimeout(() => {
+    if (this._closeTimer) clearTimeout(this._closeTimer);
+    this._closeTimer = setTimeout(() => {
+      this._closeTimer = null;
       try {
         this.socket.destroy();
       } catch {}
       this._markClosed(code, reason);
     }, 150);
-    closeTimer.unref?.();
+    this._closeTimer.unref?.();
   }
 
   _writeFrame(opcode, payload) {
     if (this.socket.destroyed) return false;
+    if ((opcode & 0x08) === 0 && (this.socket.writableLength || 0) > MAX_OUTBOUND_BUFFER_BYTES) {
+      this.close(1008, 'Slow consumer');
+      return false;
+    }
     const len = payload.length;
     let header;
     if (len < 126) {
@@ -158,6 +175,13 @@ export class WsPeer extends EventEmitter {
       }
 
       this._buf = frameTotal >= this._buf.length ? Buffer.alloc(0) : this._buf.subarray(frameTotal);
+      if (
+        this._buf.length > 0 &&
+        this._buf.buffer.byteLength > 256 * 1024 &&
+        this._buf.length < 64 * 1024
+      ) {
+        this._buf = Buffer.from(this._buf);
+      }
       this._handleFrame(fin, opcode, payload);
     }
   }
@@ -174,12 +198,14 @@ export class WsPeer extends EventEmitter {
       try {
         this.socket.end();
       } catch {}
-      const destroyTimer = setTimeout(() => {
+      if (this._destroyTimer) clearTimeout(this._destroyTimer);
+      this._destroyTimer = setTimeout(() => {
+        this._destroyTimer = null;
         try {
           this.socket.destroy();
         } catch {}
       }, 150);
-      destroyTimer.unref?.();
+      this._destroyTimer.unref?.();
       this._markClosed(code, reason);
       return;
     }
@@ -238,6 +264,13 @@ export class WsPeer extends EventEmitter {
   }
 
   _markClosed(code, reason) {
+    if (this._closeTimer) {
+      clearTimeout(this._closeTimer);
+      this._closeTimer = null;
+    }
+    this._buf = Buffer.alloc(0);
+    this._fragments = [];
+    this._fragmentOpcode = 0;
     if (this.readyState === 3) return;
     this.readyState = 3;
     this.emit('close', { code, reason });

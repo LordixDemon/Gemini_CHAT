@@ -28,6 +28,31 @@ export class CloudflareConnector extends EventEmitter {
     this._heartbeatTimer = null;
     this._stopped = true;
     this._tunnelProc = null;
+    this._exitHookAttached = false;
+    this._onProcessExit = () => {
+      if (this._tunnelProc) {
+        try {
+          this._tunnelProc.kill('SIGTERM');
+        } catch {}
+        this._tunnelProc = null;
+      }
+    };
+  }
+
+  _attachExitHook() {
+    if (this._exitHookAttached) return;
+    this._exitHookAttached = true;
+    process.on('exit', this._onProcessExit);
+  }
+
+  _detachExitHook() {
+    if (!this._exitHookAttached) return;
+    this._exitHookAttached = false;
+    process.off('exit', this._onProcessExit);
+  }
+
+  isEdgeWsConnected() {
+    return this.mode === 'edge-worker' && this.status === 'connected' && Boolean(this._ws);
   }
 
   getState() {
@@ -100,11 +125,33 @@ export class CloudflareConnector extends EventEmitter {
       } catch {}
       this._ws = null;
     }
-    if (this._tunnelProc) {
+    const proc = this._tunnelProc;
+    this._tunnelProc = null;
+    this._detachExitHook();
+    if (proc) {
+      let killTimer = null;
+      const clearKillTimer = () => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      };
+      if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
+        proc.once?.('exit', clearKillTimer);
+        proc.once?.('close', clearKillTimer);
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+        }, 500);
+        killTimer.unref?.();
+      }
       try {
-        this._tunnelProc.kill('SIGTERM');
-      } catch {}
-      this._tunnelProc = null;
+        proc.kill('SIGTERM');
+      } catch {
+        clearKillTimer();
+      }
     }
     this.edgeMobileCount = 0;
     this._setStatus('disconnected');
@@ -223,6 +270,7 @@ export class CloudflareConnector extends EventEmitter {
       windowsHide: true,
     });
     this._tunnelProc = proc;
+    this._attachExitHook();
 
     const inspectLog = (chunk) => {
       const text = chunk.toString('utf-8');
@@ -238,6 +286,10 @@ export class CloudflareConnector extends EventEmitter {
     proc.stdout.on('data', inspectLog);
     proc.stderr.on('data', inspectLog);
     proc.on('error', (err) => {
+      if (this._tunnelProc === proc) {
+        this._tunnelProc = null;
+        this._detachExitHook();
+      }
       this.lastError =
         err.code === 'ENOENT'
           ? 'cloudflared CLI not installed on PATH. Use Cloudflare Edge Worker mode or install cloudflared.'
@@ -245,7 +297,10 @@ export class CloudflareConnector extends EventEmitter {
       this._setStatus('error');
     });
     proc.on('close', (code) => {
-      this._tunnelProc = null;
+      if (this._tunnelProc === proc) {
+        this._tunnelProc = null;
+        this._detachExitHook();
+      }
       if (!this._stopped && this.status !== 'error') {
         this.lastError = `cloudflared exited (${code ?? -1})`;
         this._setStatus('disconnected');

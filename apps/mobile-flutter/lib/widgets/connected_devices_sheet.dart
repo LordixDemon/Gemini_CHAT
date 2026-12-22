@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import 'sheet_chrome.dart';
 
 Future<void> showConnectedDevicesSheet(
   BuildContext context,
@@ -90,6 +91,33 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
     );
   }
 
+  Future<void> _showErrorDetailDialog(BuildContext context, String rawError) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Детали подключения'),
+        content: SelectableText(
+          rawError,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Закрыть'),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              controller.reconnectNow();
+            },
+            icon: const Icon(Icons.refresh_rounded, size: 17),
+            label: const Text('Повторить'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -115,16 +143,7 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: TelemetryColors.borderStrong,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                ),
-              ),
+              const SheetDragHandle(),
               const SizedBox(height: 12),
               Row(
                 children: [
@@ -142,12 +161,12 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                     visualDensity: VisualDensity.compact,
                     tooltip: 'Обновить список',
                     onPressed: controller.requestDevicesList,
-                    icon: const Icon(Icons.refresh_rounded, size: 19),
+                    icon: const Icon(Icons.refresh_rounded, size: 20),
                   ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     onPressed: onClose,
-                    icon: const Icon(Icons.close_rounded),
+                    icon: const Icon(Icons.close_rounded, size: 21),
                   ),
                 ],
               ),
@@ -156,7 +175,7 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                 child: ListView(
                   controller: scrollController,
                   children: [
-                    // 1. Current Active Computer
+                    // 1. Current Active Computer (fixed geometry: never expands/shrinks during reconnect ticks)
                     Container(
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
@@ -169,80 +188,97 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
-                            children: [
-                              Container(
-                                width: 38,
-                                height: 38,
-                                decoration: BoxDecoration(
-                                  color: statusColor.withValues(alpha: 0.14),
-                                  borderRadius: BorderRadius.circular(11),
+                          SizedBox(
+                            height: 44,
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: statusColor.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(11),
+                                  ),
+                                  child: Icon(
+                                    Icons.laptop_mac_rounded,
+                                    size: 21,
+                                    color: statusColor,
+                                  ),
                                 ),
-                                child: Icon(
-                                  Icons.laptop_mac_rounded,
-                                  size: 20,
-                                  color: statusColor,
-                                ),
-                              ),
-                              const SizedBox(width: 11),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      cleanHost,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w700,
+                                const SizedBox(width: 11),
+                                Expanded(
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        cleanHost,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w700,
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    ValueListenableBuilder<int?>(
-                                      valueListenable: controller.latencyNotifier,
-                                      builder: (_, latency, _) {
-                                        final pingStr = latency != null ? ' · $latency мс' : '';
-                                        return Text(
-                                          isLive
+                                      const SizedBox(height: 2),
+                                      ValueListenableBuilder<int?>(
+                                        valueListenable: controller.latencyNotifier,
+                                        builder: (_, latency, _) {
+                                          final pingStr = latency != null ? ' · $latency мс' : '';
+                                          final lineText = isLive
                                               ? '${controller.activeTransport}$pingStr • Подключён'
                                               : (hasConnError
-                                                    ? 'Ошибка подключения'
-                                                    : 'Подключение…'),
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w600,
-                                            color: statusColor,
-                                          ),
-                                        );
-                                      },
+                                                    ? TelemetryFormatters.compactConnectionError(
+                                                        controller.lastError,
+                                                      )
+                                                    : 'Подключение…');
+                                          return Text(
+                                            lineText,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: statusColor,
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                if (hasConnError)
+                                  IconButton(
+                                    tooltip: 'Детали ошибки',
+                                    padding: EdgeInsets.zero,
+                                    visualDensity: VisualDensity.compact,
+                                    style: IconButton.styleFrom(
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      minimumSize: const Size(34, 34),
                                     ),
-                                  ],
+                                    onPressed: () =>
+                                        _showErrorDetailDialog(context, controller.lastError!),
+                                    icon: Icon(
+                                      Icons.info_outline_rounded,
+                                      size: 18,
+                                      color: statusColor,
+                                    ),
+                                  ),
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    minimumSize: const Size(0, 36),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                                    foregroundColor: TelemetryColors.accentBright,
+                                  ),
+                                  onPressed: controller.reconnectNow,
+                                  icon: const Icon(Icons.sync_rounded, size: 17),
+                                  label: const Text('Повтор', style: TextStyle(fontSize: 12.5)),
                                 ),
-                              ),
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  foregroundColor: TelemetryColors.accentBright,
-                                ),
-                                onPressed: controller.reconnectNow,
-                                icon: const Icon(Icons.sync_rounded, size: 16),
-                                label: const Text('Обновить', style: TextStyle(fontSize: 12)),
-                              ),
-                            ],
-                          ),
-                          if (hasConnError) ...[
-                            const SizedBox(height: 8),
-                            Text(
-                              controller.lastError!,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                color: Color(0xFFFECDD3),
-                              ),
+                              ],
                             ),
-                          ],
+                          ),
                           if (machine != null &&
                               (machine.lanUrl.isNotEmpty || machine.cloudflareUrl.isNotEmpty)) ...[
                             const SizedBox(height: 10),
@@ -253,10 +289,14 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                                 borderRadius: BorderRadius.circular(8),
                                 onTap: () => _copyEndpoint(context, 'LAN адрес', machine.lanUrl),
                                 child: Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 3),
+                                  padding: const EdgeInsets.symmetric(vertical: 4),
                                   child: Row(
                                     children: [
-                                      const Icon(Icons.lan_outlined, size: 14, color: TelemetryColors.live),
+                                      const Icon(
+                                        Icons.lan_outlined,
+                                        size: 14,
+                                        color: TelemetryColors.live,
+                                      ),
                                       const SizedBox(width: 7),
                                       Expanded(
                                         child: Text(
@@ -270,7 +310,11 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                                           ),
                                         ),
                                       ),
-                                      const Icon(Icons.copy_rounded, size: 13, color: TelemetryColors.textDim),
+                                      const Icon(
+                                        Icons.copy_rounded,
+                                        size: 14,
+                                        color: TelemetryColors.textDim,
+                                      ),
                                     ],
                                   ),
                                 ),
@@ -284,10 +328,14 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                                   machine.cloudflareUrl,
                                 ),
                                 child: Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 3),
+                                  padding: const EdgeInsets.symmetric(vertical: 4),
                                   child: Row(
                                     children: [
-                                      const Icon(Icons.cloud_outlined, size: 14, color: TelemetryColors.cyan),
+                                      const Icon(
+                                        Icons.cloud_outlined,
+                                        size: 14,
+                                        color: TelemetryColors.cyan,
+                                      ),
                                       const SizedBox(width: 7),
                                       Expanded(
                                         child: Text(
@@ -301,7 +349,11 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                                           ),
                                         ),
                                       ),
-                                      const Icon(Icons.copy_rounded, size: 13, color: TelemetryColors.textDim),
+                                      const Icon(
+                                        Icons.copy_rounded,
+                                        size: 14,
+                                        color: TelemetryColors.textDim,
+                                      ),
                                     ],
                                   ),
                                 ),
@@ -311,28 +363,139 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                       ),
                     ),
 
-                    const SizedBox(height: 18),
-
-                    // 2. Paired Mobile Devices on This Mac
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'ПОДКЛЮЧЁННЫЕ УСТРОЙСТВА (${devices.length})',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.8,
-                              color: TelemetryColors.textDim,
+                    // 2. Quick Switcher (placed right below the fixed active card so tap targets never drift!)
+                    if (otherMachines.isNotEmpty) ...[
+                      const SizedBox(height: 18),
+                      const Text(
+                        'БЫСТРОЕ ПЕРЕКЛЮЧЕНИЕ',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.8,
+                          color: TelemetryColors.textDim,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      for (final m in otherMachines) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Material(
+                            color: TelemetryColors.bgElevated,
+                            borderRadius: BorderRadius.circular(14),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(14),
+                              onTap: () {
+                                HapticFeedback.lightImpact();
+                                onClose();
+                                controller.connectToMachine(m);
+                              },
+                              child: Container(
+                                constraints: const BoxConstraints(minHeight: 54),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(color: TelemetryColors.border),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      width: 34,
+                                      height: 34,
+                                      decoration: BoxDecoration(
+                                        color: TelemetryColors.accent.withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(9),
+                                      ),
+                                      child: const Icon(
+                                        Icons.laptop_mac_rounded,
+                                        size: 18,
+                                        color: TelemetryColors.accentBright,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 11),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            TelemetryFormatters.cleanMachineName(m.machineName),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          if (m.lanUrl.isNotEmpty)
+                                            Text(
+                                              m.lanUrl.replaceFirst(RegExp(r'^https?://'), ''),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontFamily: 'monospace',
+                                                fontSize: 11,
+                                                color: TelemetryColors.textDim,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (m.macAddress.isNotEmpty)
+                                      IconButton(
+                                        tooltip: 'Разбудить (WoL)',
+                                        onPressed: () {
+                                          HapticFeedback.lightImpact();
+                                          controller.wakeMachine(m);
+                                        },
+                                        icon: const Icon(
+                                          Icons.bolt_rounded,
+                                          size: 18,
+                                          color: TelemetryColors.live,
+                                        ),
+                                      ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                        vertical: 7,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: TelemetryColors.accent.withValues(alpha: 0.16),
+                                        borderRadius: BorderRadius.circular(9),
+                                      ),
+                                      child: const Text(
+                                        'Войти',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: TelemetryColors.accentBright,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
                         ),
                       ],
+                    ],
+
+                    const SizedBox(height: 14),
+
+                    // 3. Paired Mobile Devices on This Mac
+                    Text(
+                      'ПОДКЛЮЧЁННЫЕ УСТРОЙСТВА (${devices.length})',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.8,
+                        color: TelemetryColors.textDim,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     if (devices.isEmpty)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
                         decoration: BoxDecoration(
                           color: TelemetryColors.bgElevated,
                           borderRadius: BorderRadius.circular(14),
@@ -355,206 +518,30 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                           children: [
                             for (var i = 0; i < devices.length; i++) ...[
                               if (i > 0) const Divider(height: 1, color: TelemetryColors.border),
-                              Builder(
-                                builder: (_) {
-                                  final dev = devices[i];
-                                  final isThisDevice = dev.id.isNotEmpty &&
-                                      dev.id == controller.currentDeviceId;
-                                  final seen = TelemetryFormatters.relativeTime(dev.lastSeenAtMs);
-                                  return Padding(
-                                    padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-                                    child: Row(
-                                      children: [
-                                        Container(
-                                          width: 34,
-                                          height: 34,
-                                          decoration: BoxDecoration(
-                                            color: (dev.online
-                                                    ? TelemetryColors.live
-                                                    : TelemetryColors.bgPanel)
-                                                .withValues(alpha: dev.online ? 0.14 : 1.0),
-                                            borderRadius: BorderRadius.circular(9),
-                                          ),
-                                          child: Icon(
-                                            _platformIcon(dev.platform),
-                                            size: 18,
-                                            color: dev.online
-                                                ? TelemetryColors.live
-                                                : TelemetryColors.textSecondary,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 10),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Row(
-                                                children: [
-                                                  Flexible(
-                                                    child: Text(
-                                                      dev.name,
-                                                      maxLines: 1,
-                                                      overflow: TextOverflow.ellipsis,
-                                                      style: const TextStyle(
-                                                        fontSize: 13.5,
-                                                        fontWeight: FontWeight.w600,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  if (isThisDevice) ...[
-                                                    const SizedBox(width: 6),
-                                                    Container(
-                                                      padding: const EdgeInsets.symmetric(
-                                                        horizontal: 6,
-                                                        vertical: 1.5,
-                                                      ),
-                                                      decoration: BoxDecoration(
-                                                        color: TelemetryColors.accent
-                                                            .withValues(alpha: 0.18),
-                                                        borderRadius: BorderRadius.circular(99),
-                                                      ),
-                                                      child: const Text(
-                                                        'Это устройство',
-                                                        style: TextStyle(
-                                                          fontSize: 10,
-                                                          fontWeight: FontWeight.w700,
-                                                          color: TelemetryColors.accentBright,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                  if (dev.online) ...[
-                                                    const SizedBox(width: 6),
-                                                    Container(
-                                                      padding: const EdgeInsets.symmetric(
-                                                        horizontal: 6,
-                                                        vertical: 1.5,
-                                                      ),
-                                                      decoration: BoxDecoration(
-                                                        color: TelemetryColors.live
-                                                            .withValues(alpha: 0.15),
-                                                        borderRadius: BorderRadius.circular(99),
-                                                      ),
-                                                      child: const Text(
-                                                        'Онлайн',
-                                                        style: TextStyle(
-                                                          fontSize: 10,
-                                                          fontWeight: FontWeight.w700,
-                                                          color: TelemetryColors.live,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ],
-                                              ),
-                                              const SizedBox(height: 2),
-                                              Text(
-                                                [
-                                                  dev.platform,
-                                                  if (dev.remoteAddress.isNotEmpty) dev.remoteAddress,
-                                                  if (seen.isNotEmpty) seen,
-                                                ].join(' · '),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: const TextStyle(
-                                                  fontSize: 11.5,
-                                                  color: TelemetryColors.textDim,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        if (!isThisDevice)
-                                          IconButton(
-                                            visualDensity: VisualDensity.compact,
-                                            tooltip: 'Отвязать устройство',
-                                            onPressed: () => _confirmRevoke(context, dev),
-                                            icon: const Icon(
-                                              Icons.link_off_rounded,
-                                              size: 18,
-                                              color: TelemetryColors.danger,
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  );
-                                },
+                              _PairedDeviceRow(
+                                dev: devices[i],
+                                isThisDevice:
+                                    devices[i].id.isNotEmpty &&
+                                    devices[i].id == controller.currentDeviceId,
+                                platformIcon: _platformIcon(devices[i].platform),
+                                onRevoke: () => _confirmRevoke(context, devices[i]),
                               ),
                             ],
                           ],
                         ),
                       ),
 
-                    // 3. Switch Other Saved Computers
-                    if (otherMachines.isNotEmpty) ...[
-                      const SizedBox(height: 18),
-                      const Text(
-                        'ДРУГИЕ КОМПЬЮТЕРЫ',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.8,
-                          color: TelemetryColors.textDim,
-                        ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      height: 48,
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          onClose();
+                          controller.disconnect();
+                        },
+                        icon: const Icon(Icons.add_to_queue_rounded, size: 18),
+                        label: const Text('К списку компьютеров / Добавить ПК'),
                       ),
-                      const SizedBox(height: 8),
-                      for (final m in otherMachines)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: Material(
-                            color: TelemetryColors.bgElevated,
-                            borderRadius: BorderRadius.circular(13),
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(13),
-                              onTap: () {
-                                onClose();
-                                controller.connectToMachine(m);
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                                child: Row(
-                                  children: [
-                                    const Icon(
-                                      Icons.laptop_mac_rounded,
-                                      size: 18,
-                                      color: TelemetryColors.accentBright,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        TelemetryFormatters.cleanMachineName(m.machineName),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                    const Text(
-                                      'Переключиться',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: TelemetryColors.accentBright,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-
-                    const SizedBox(height: 14),
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        onClose();
-                        controller.disconnect();
-                      },
-                      icon: const Icon(Icons.add_to_queue_rounded, size: 18),
-                      label: const Text('К списку компьютеров / Добавить ПК'),
                     ),
                   ],
                 ),
@@ -563,6 +550,131 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _PairedDeviceRow extends StatelessWidget {
+  final PairedMobileDevice dev;
+  final bool isThisDevice;
+  final IconData platformIcon;
+  final VoidCallback onRevoke;
+
+  const _PairedDeviceRow({
+    required this.dev,
+    required this.isThisDevice,
+    required this.platformIcon,
+    required this.onRevoke,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final seen = TelemetryFormatters.relativeTime(dev.lastSeenAtMs);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      child: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: (dev.online ? TelemetryColors.live : TelemetryColors.bgPanel)
+                  .withValues(alpha: dev.online ? 0.14 : 1.0),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(
+              platformIcon,
+              size: 18,
+              color: dev.online ? TelemetryColors.live : TelemetryColors.textSecondary,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        dev.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (isThisDevice) ...[
+                      const SizedBox(width: 6),
+                      _DeviceBadgeChip(
+                        label: 'Это устройство',
+                        color: TelemetryColors.accentBright,
+                        fillAlpha: 0.18,
+                      ),
+                    ],
+                    if (dev.online) ...[
+                      const SizedBox(width: 6),
+                      _DeviceBadgeChip(
+                        label: 'Онлайн',
+                        color: TelemetryColors.live,
+                        fillAlpha: 0.15,
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  [
+                    dev.platform,
+                    if (dev.remoteAddress.isNotEmpty) dev.remoteAddress,
+                    if (seen.isNotEmpty) seen,
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11.5, color: TelemetryColors.textDim),
+                ),
+              ],
+            ),
+          ),
+          if (!isThisDevice)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'Отвязать устройство',
+              onPressed: onRevoke,
+              icon: const Icon(
+                Icons.link_off_rounded,
+                size: 18,
+                color: TelemetryColors.danger,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DeviceBadgeChip extends StatelessWidget {
+  final String label;
+  final Color color;
+  final double fillAlpha;
+
+  const _DeviceBadgeChip({
+    required this.label,
+    required this.color,
+    required this.fillAlpha,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: fillAlpha),
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: color),
+      ),
     );
   }
 }

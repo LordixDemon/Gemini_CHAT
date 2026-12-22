@@ -127,6 +127,66 @@ export class RemoteWebviewManager implements vscode.WebviewViewProvider {
             void vscode.window.showInformationMessage('Pairing URL copied to clipboard.');
             break;
           }
+          case 'discoverPeers': {
+            const res = await handle.client.discoverPeers({ timeoutMs: 1200 });
+            webview.postMessage({ type: 'peersDiscovered', discovered: res.discovered || [] });
+            await this.refreshAll();
+            break;
+          }
+          case 'pairPeer': {
+            const res = await handle.client.pairPeer({
+              lanUrl: String(msg.lanUrl || ''),
+              pin: String(msg.pin || ''),
+              pairingInput: String(msg.pairingInput || ''),
+            });
+            webview.postMessage({
+              type: 'peerPairResult',
+              ok: Boolean(res.ok),
+              error: res.error || '',
+              peer: res.peer || null,
+            });
+            await this.refreshAll(res.status);
+            break;
+          }
+          case 'removePeer': {
+            const res = await handle.client.removePeer(String(msg.peerId || ''));
+            await this.refreshAll(res.status);
+            break;
+          }
+          case 'rpc': {
+            const res = await handle.client.callRpc(
+              String(msg.type || ''),
+              (msg.payload as Record<string, unknown>) || {},
+              'Antigravity IDE',
+            );
+            webview.postMessage({
+              type: 'rpcResult',
+              reqId: msg.reqId,
+              ok: Boolean(res.ok),
+              rpcType: res.type || '',
+              payload: res.payload || {},
+            });
+            if (msg.type === 'chat.send' || msg.type === 'chat.new' || msg.type === 'chat.stop') {
+              await this.refreshAll();
+            }
+            break;
+          }
+          case 'fetchImage': {
+            const img = await handle.client.fetchImage({
+              path: String(msg.path || ''),
+              conversationId: String(msg.conversationId || ''),
+              peerId: String(msg.peerId || ''),
+            });
+            webview.postMessage({
+              type: 'imageResult',
+              reqId: msg.reqId,
+              ok: Boolean(img.ok),
+              mimeType: img.mimeType || 'image/png',
+              base64Data: img.buffer ? img.buffer.toString('base64') : '',
+              error: img.error || '',
+            });
+            break;
+          }
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -212,10 +272,80 @@ export class RemoteWebviewManager implements vscode.WebviewViewProvider {
     .hidden { display: none !important; }
     .warn-card { border-color: var(--warn); }
     .danger-btn { background: rgba(239, 68, 68, 0.16); color: #FCA5A5; border: 1px solid var(--danger); }
+    .host-tag {
+      padding: 1px 6px; border-radius: 99px; font-size: 10px;
+      background: rgba(56, 189, 248, 0.16); color: var(--accent); white-space: nowrap;
+    }
+    .sess-btn {
+      width: 100%; text-align: left; background: rgba(255,255,255,0.02);
+      color: var(--fg); border: 1px solid var(--border); border-radius: 6px;
+      padding: 7px 8px; display: flex; flex-direction: column; gap: 2px;
+    }
+    .sess-btn:hover { border-color: var(--accent); }
+    .chat-box {
+      max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+      padding: 6px; background: rgba(0,0,0,0.22); border: 1px solid var(--border); border-radius: 6px;
+    }
+    .bubble-u {
+      align-self: flex-end; max-width: 88%; padding: 6px 8px; border-radius: 8px;
+      background: rgba(56,189,248,0.16); border: 1px solid rgba(56,189,248,0.35);
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .bubble-a {
+      padding: 6px 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .bubble-img { max-width: 100%; max-height: 180px; border-radius: 6px; display: block; margin: 4px 0; }
+    textarea {
+      width: 100%; padding: 6px 8px; resize: vertical;
+      background: var(--vscode-input-background, #090D14);
+      color: var(--vscode-input-foreground, #F1F5F9);
+      border: 1px solid var(--border); border-radius: 5px; font-family: inherit; font-size: 12px;
+    }
   </style>
 </head>
 <body>
   <div class="stack">
+    <!-- LAN Peers & Remote Chat Cockpit -->
+    <div class="card stack">
+      <div class="row-between">
+        <strong>LAN Машины и Удалённые чаты</strong>
+        <button id="btnDiscoverPeers" class="ghost">Найти в LAN</button>
+      </div>
+      <div id="discoveredBox" class="stack hidden"></div>
+      <div class="row-between" style="gap:5px">
+        <input id="peerLanUrl" type="text" placeholder="http://192.168.1.50:7443" style="flex:2">
+        <input id="peerPin" type="text" maxlength="7" placeholder="PIN" style="flex:1">
+        <button id="btnPairPeer">Связать</button>
+      </div>
+      <input id="peerQrUrl" type="text" placeholder="Или вставьте QR-ссылку /pair?t=... с другого ПК">
+      <div id="peerStatusMsg" class="muted hidden"></div>
+      <div id="peersList" class="stack"></div>
+
+      <!-- Inline Remote Chat List / Active Chat -->
+      <div id="remoteSessionsSection" class="stack" style="margin-top:4px">
+        <div class="row-between">
+          <span class="muted">Чаты (LAN + локальные)</span>
+          <button id="btnNewRemoteChat" class="ghost">+ Новый чат</button>
+        </div>
+        <div id="remoteSessionsList" class="stack"></div>
+      </div>
+
+      <div id="remoteChatBox" class="stack hidden" style="margin-top:4px">
+        <div class="row-between">
+          <button id="btnCloseChat" class="ghost">← Назад</button>
+          <strong id="chatBoxTitle" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Чат</strong>
+          <button id="btnStopChat" class="danger-btn hidden">■ Стоп</button>
+        </div>
+        <select id="newChatHostSel" class="hidden"></select>
+        <div id="chatBoxSteps" class="chat-box"></div>
+        <div class="row-between" style="align-items:flex-end">
+          <textarea id="chatBoxPrompt" rows="2" placeholder="Написать в удалённый чат…"></textarea>
+          <button id="btnSendChat">Отпр.</button>
+        </div>
+      </div>
+    </div>
+
     <div id="pendingCard" class="card warn-card hidden">
       <div class="row-between" style="margin-bottom:6px">
         <div style="display:flex;align-items:center;gap:6px">
@@ -292,18 +422,138 @@ export class RemoteWebviewManager implements vscode.WebviewViewProvider {
     const vscode = acquireVsCodeApi();
     let currentUrl = '';
     let cfTouched = false;
+    let lastStatus = null;
+    let activeConvId = null;
+    let inRemoteChat = false;
+    let rpcSeq = 0;
+    const rpcWaiters = new Map();
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
+    function sendWebviewRpc(type, payload) {
+      return new Promise((resolve) => {
+        const reqId = 'v_' + (++rpcSeq);
+        rpcWaiters.set(reqId, resolve);
+        vscode.postMessage({ action: 'rpc', reqId, type, payload });
+      });
+    }
+
+    function fetchWebviewImage(imgPath, convId) {
+      return new Promise((resolve) => {
+        const reqId = 'vi_' + (++rpcSeq);
+        rpcWaiters.set(reqId, resolve);
+        vscode.postMessage({ action: 'fetchImage', reqId, path: imgPath, conversationId: convId || '' });
+      });
+    }
+
     window.addEventListener('message', (ev) => {
       const msg = ev.data;
       if (msg?.type === 'status' && msg.status) render(msg.status);
+      if (msg?.type === 'rpcResult' && rpcWaiters.has(msg.reqId)) {
+        const fn = rpcWaiters.get(msg.reqId);
+        rpcWaiters.delete(msg.reqId);
+        fn(msg);
+      }
+      if (msg?.type === 'imageResult' && rpcWaiters.has(msg.reqId)) {
+        const fn = rpcWaiters.get(msg.reqId);
+        rpcWaiters.delete(msg.reqId);
+        fn(msg);
+      }
+      if (msg?.type === 'peersDiscovered') {
+        const box = document.getElementById('discoveredBox');
+        const list = msg.discovered || [];
+        box.classList.remove('hidden');
+        box.innerHTML = list.length
+          ? list.map((m) =>
+              '<div class="row-between"><span>💻 ' + esc(m.machineName) + ' <span class="muted">(' + esc(m.lanUrl) + ')</span></span>' +
+              '<button class="ghost" data-pick-url="' + esc(m.lanUrl) + '">Выбрать</button></div>'
+            ).join('')
+          : '<span class="muted">В локальной сети других Bridge не найдено.</span>';
+        box.querySelectorAll('[data-pick-url]').forEach((b) => {
+          b.onclick = () => {
+            document.getElementById('peerLanUrl').value = b.dataset.pickUrl;
+            document.getElementById('peerPin').focus();
+          };
+        });
+      }
+      if (msg?.type === 'peerPairResult') {
+        const el = document.getElementById('peerStatusMsg');
+        el.classList.remove('hidden');
+        el.textContent = msg.ok ? 'Подключено: ' + (msg.peer?.machineName || 'LAN ПК') : (msg.error || 'Ошибка сопряжения');
+        if (msg.ok) {
+          document.getElementById('peerPin').value = '';
+          document.getElementById('peerQrUrl').value = '';
+        }
+      }
     });
 
+    async function refreshOpenRemoteChat() {
+      if (!inRemoteChat || !activeConvId) return;
+      const res = await sendWebviewRpc('session.detail', { conversationId: activeConvId, maxSteps: 60 });
+      const d = res?.payload?.detail;
+      if (!d) return;
+      document.getElementById('chatBoxTitle').textContent = (d.summary?.isRemotePeer ? '💻 ' + d.summary.hostName + ' · ' : '') + (d.summary?.title || activeConvId);
+      document.getElementById('btnStopChat').classList.toggle('hidden', d.summary?.status !== 'working');
+      const box = document.getElementById('chatBoxSteps');
+      const steps = (d.steps || []).filter((s) => s.role !== 'tool_result');
+      box.innerHTML = steps.map((s) => {
+        const mediaHtml = (s.media || []).map((m) => '<img class="bubble-img" data-vimg="' + esc(m.path || m.uri) + '" alt="' + esc(m.fileName || '') + '">').join('');
+        if (s.role === 'user') return '<div class="bubble-u">' + mediaHtml + esc(s.content || '') + '</div>';
+        return '<div class="bubble-a">' + mediaHtml + esc(s.content || (s.toolCalls || []).map((t) => t.summary).join('\\n')) + '</div>';
+      }).join('') || '<span class="muted">Пусто</span>';
+      box.querySelectorAll('img[data-vimg]').forEach((imgEl) => {
+        fetchWebviewImage(imgEl.dataset.vimg, activeConvId).then((r) => {
+          if (r?.ok && r.base64Data) imgEl.src = 'data:' + (r.mimeType || 'image/png') + ';base64,' + r.base64Data;
+        });
+      });
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function openRemoteChat(convId) {
+      activeConvId = convId;
+      inRemoteChat = true;
+      document.getElementById('remoteSessionsSection').classList.add('hidden');
+      document.getElementById('remoteChatBox').classList.remove('hidden');
+      document.getElementById('newChatHostSel').classList.add('hidden');
+      document.getElementById('chatBoxSteps').innerHTML = '<span class="muted">Загрузка…</span>';
+      void refreshOpenRemoteChat();
+    }
+
     function render(st) {
+      lastStatus = st;
       document.getElementById('hostName').textContent = st.machineName + ' :' + st.port;
+
+      const peers = st.lanPeers || [];
+      const pListEl = document.getElementById('peersList');
+      pListEl.innerHTML = peers.length
+        ? peers.map((p) =>
+            '<div class="row-between"><span>' + (p.status === 'connected' ? '🟢 ' : '⚪ ') + esc(p.machineName) +
+            ' <span class="muted">(' + (p.sessionCount || 0) + ' чат.)</span></span>' +
+            '<button class="danger-btn" data-rm-peer="' + esc(p.peerId) + '">X</button></div>'
+          ).join('')
+        : '<span class="muted">Нет подключённых LAN-машин.</span>';
+      pListEl.querySelectorAll('[data-rm-peer]').forEach((b) => {
+        b.onclick = () => vscode.postMessage({ action: 'removePeer', peerId: b.dataset.rmPeer });
+      });
+
+      const sessEl = document.getElementById('remoteSessionsList');
+      const allSessions = (st.sessions || []).slice(0, 12);
+      sessEl.innerHTML = allSessions.length
+        ? allSessions.map((s) =>
+            '<button class="sess-btn" data-open-s="' + esc(s.id) + '">' +
+            '<div class="row-between"><strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(s.title || s.id) + '</strong>' +
+            (s.isRemotePeer ? '<span class="host-tag">💻 ' + esc(s.hostName) + '</span>' : '<span class="muted">лок.</span>') +
+            '</div><span class="muted">' + esc(s.status || 'idle') + (s.workspaceName ? ' · ' + esc(s.workspaceName) : '') + '</span></button>'
+          ).join('')
+        : '<span class="muted">Сессий нет</span>';
+      sessEl.querySelectorAll('[data-open-s]').forEach((b) => {
+        b.onclick = () => openRemoteChat(b.dataset.openS);
+      });
+      if (inRemoteChat && activeConvId) {
+        void refreshOpenRemoteChat();
+      }
       document.getElementById('onlineBadge').textContent = st.connectedClients.total + ' online';
       document.getElementById('pinCode').textContent = st.pairing.formattedPin;
       if (st.pairing.pairingUrl !== currentUrl) {
@@ -381,6 +631,57 @@ export class RemoteWebviewManager implements vscode.WebviewViewProvider {
         b.onclick = () => vscode.postMessage({ action: 'revokeDevice', deviceId: b.dataset.rev });
       });
     }
+
+    document.getElementById('btnDiscoverPeers').onclick = () => {
+      vscode.postMessage({ action: 'discoverPeers' });
+    };
+    document.getElementById('btnPairPeer').onclick = () => {
+      vscode.postMessage({
+        action: 'pairPeer',
+        lanUrl: document.getElementById('peerLanUrl').value.trim(),
+        pin: document.getElementById('peerPin').value.trim(),
+        pairingInput: document.getElementById('peerQrUrl').value.trim(),
+      });
+    };
+    document.getElementById('btnNewRemoteChat').onclick = () => {
+      activeConvId = null;
+      inRemoteChat = true;
+      document.getElementById('remoteSessionsSection').classList.add('hidden');
+      document.getElementById('remoteChatBox').classList.remove('hidden');
+      document.getElementById('chatBoxTitle').textContent = 'Новый Турбо-чат';
+      document.getElementById('btnStopChat').classList.add('hidden');
+      document.getElementById('chatBoxSteps').innerHTML = '<span class="muted">Выберите машину и напишите промпт.</span>';
+      const sel = document.getElementById('newChatHostSel');
+      const peers = (lastStatus?.lanPeers || []).filter((p) => p.status === 'connected');
+      sel.innerHTML = '<option value="">Этот ПК (' + esc(lastStatus?.machineName || 'Local') + ')</option>' +
+        peers.map((p) => '<option value="' + esc(p.peerId) + '">💻 ' + esc(p.machineName) + '</option>').join('');
+      sel.classList.remove('hidden');
+    };
+    document.getElementById('btnCloseChat').onclick = () => {
+      inRemoteChat = false;
+      activeConvId = null;
+      document.getElementById('remoteChatBox').classList.add('hidden');
+      document.getElementById('remoteSessionsSection').classList.remove('hidden');
+    };
+    document.getElementById('btnStopChat').onclick = async () => {
+      if (!activeConvId) return;
+      await sendWebviewRpc('chat.stop', { conversationId: activeConvId });
+      void refreshOpenRemoteChat();
+    };
+    document.getElementById('btnSendChat').onclick = async () => {
+      const inp = document.getElementById('chatBoxPrompt');
+      const prompt = inp.value.trim();
+      if (!prompt) return;
+      inp.value = '';
+      if (activeConvId) {
+        await sendWebviewRpc('chat.send', { conversationId: activeConvId, prompt });
+        void refreshOpenRemoteChat();
+      } else {
+        const peerId = document.getElementById('newChatHostSel').value || '';
+        const res = await sendWebviewRpc('chat.new', { prompt, ...(peerId ? { peerId } : {}), turbo: true });
+        if (res?.payload?.conversationId) openRemoteChat(res.payload.conversationId);
+      }
+    };
 
     document.getElementById('btnRotate').onclick = () => vscode.postMessage({ action: 'rotatePin' });
     document.getElementById('btnAllowAll').onclick = () =>

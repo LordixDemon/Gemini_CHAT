@@ -46,12 +46,13 @@
         <button class="tab" data-tab="chat">Агент</button>
         <button class="tab" data-tab="workspace">Diff &amp; Git <span id="diffCount" class="badge">0</span></button>
         <button class="tab" data-tab="terminal">Терминал</button>
+        <button class="tab" data-tab="env">Среда</button>
       </nav>
 
       <!-- Tab 1: Sessions List -->
       <section id="tab-sessions" class="tab-panel active">
         <div class="panel-toolbar">
-          <button id="newSessionBtn" class="btn-primary sm">+ Новая задача</button>
+          <button id="newSessionBtn" class="btn-primary sm">+ Новый Турбо-чат</button>
           <button id="refreshSessionsBtn" class="btn-ghost sm">Обновить</button>
         </div>
         <div id="sessionsList" class="list-stack"></div>
@@ -59,19 +60,35 @@
 
       <!-- Tab 2: Live Conversation & Agent Stream -->
       <section id="tab-chat" class="tab-panel chat-layout">
-        <div id="chatHeader" class="chat-subheader">Выберите сессию или создайте новую</div>
+        <div id="chatHeaderWrap" class="chat-subheader-wrap">
+          <div id="chatHeader" class="chat-subheader">Выберите сессию или создайте новую</div>
+          <div id="artifactsBar" class="artifacts-bar hidden"></div>
+          <div class="chat-controls-bar">
+            <select id="peerHostSelect" class="chip-select hidden" title="Машина для нового чата">
+              <option value="">Этот ПК</option>
+            </select>
+            <select id="modelSelect" class="chip-select" title="Модель и мышление">
+              <option value="">Модель: Авто</option>
+            </select>
+            <button id="turboToggleBtn" type="button" class="chip-btn chip-live" title="Автоподтверждение для нового чата">⚡ Турбо</button>
+            <span id="tokenBadge" class="mono-tag hidden">0k tok</span>
+            <button id="stopAgentBtn" type="button" class="btn-danger sm hidden">■ Стоп</button>
+          </div>
+        </div>
         <div id="stepsStream" class="steps-stream"></div>
+        <div id="mentionHints" class="mention-hints hidden"></div>
 
         <!-- Quick Slash Chips -->
         <div class="slash-strip">
-          <button class="slash-chip" data-slash="/plan ">/plan</button>
-          <button class="slash-chip" data-slash="/boost ">/boost</button>
-          <button class="slash-chip" data-slash="/compact">/compact</button>
-          <button class="slash-chip" data-slash="Запусти тесты и проверь ошибки">Проверить тесты</button>
+          <button type="button" class="slash-chip" data-slash="/plan ">/plan</button>
+          <button type="button" class="slash-chip" data-slash="/boost ">/boost</button>
+          <button type="button" class="slash-chip" data-slash="/compact">/compact</button>
+          <button type="button" class="slash-chip" data-slash="/goal ">/goal</button>
+          <button type="button" class="slash-chip" data-slash="Запусти тесты и проверь ошибки">Тесты</button>
         </div>
 
         <form id="chatForm" class="composer">
-          <textarea id="promptInput" rows="1" placeholder="Инструкция для Antigravity…"></textarea>
+          <textarea id="promptInput" rows="1" placeholder="Инструкция (или @файл, /команда)…"></textarea>
           <button type="submit" class="send-btn" aria-label="Отправить">Отправить</button>
         </form>
       </section>
@@ -98,6 +115,19 @@
           <input id="cmdInput" type="text" class="mono-input" placeholder="Команда (например, git diff --stat)">
           <button type="submit" class="send-btn">Run</button>
         </form>
+      </section>
+
+      <!-- Tab 5: Host Telemetry, Schedules & Agent Environment -->
+      <section id="tab-env" class="tab-panel">
+        <div class="panel-toolbar">
+          <span class="session-title">Хост, MCP и Расписание</span>
+          <button id="refreshEnvBtn" class="btn-ghost sm">Обновить</button>
+        </div>
+        <div id="hostTelemetryBox" class="env-card"></div>
+        <div class="env-section-title">Расписание (Cron / интервал)</div>
+        <div id="schedulesList" class="list-stack"></div>
+        <div class="env-section-title">MCP-серверы и Скиллы</div>
+        <div id="envSummaryList" class="list-stack"></div>
       </section>
 
       <!-- Native Antigravity-style Pending File Changes Bar ("Сохранить всё") -->
@@ -138,6 +168,44 @@
         </div>
       </div>
     </aside>
+
+    <!-- Interactive Agent Question Sheet -->
+    <aside id="questionSheet" class="approval-sheet hidden" aria-live="polite">
+      <div class="approval-inner" style="border-color: var(--cyan);">
+        <div class="approval-head">
+          <span class="gate-pill" style="color:var(--cyan);background:rgba(56,189,248,0.14)">Вопрос от агента</span>
+          <button id="btnForwardQuestion" type="button" class="btn-ghost sm">На экран ПК</button>
+        </div>
+        <div id="questionBody" class="question-body"></div>
+        <div class="approval-actions" style="grid-template-columns: 1fr;">
+          <button id="btnSubmitQuestion" type="button" class="btn-live">Отправить ответ</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Artifact / Lightbox Overlays -->
+    <div id="artifactModal" class="modal-backdrop hidden">
+      <div class="modal-sheet">
+        <div class="modal-head">
+          <strong id="artifactTitle">Артефакт</strong>
+          <button id="artifactCloseBtn" type="button" class="btn-ghost sm">Закрыть</button>
+        </div>
+        <div id="artifactBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <div id="imageLightbox" class="lightbox hidden">
+      <div class="lightbox-head">
+        <span id="lightboxTitle" class="lightbox-title"></span>
+        <div style="display:flex;gap:8px;">
+          <button id="lightboxCopyBtn" type="button" class="btn-ghost sm">Копировать путь</button>
+          <button id="lightboxCloseBtn" type="button" class="btn-ghost sm">✕ Закрыть</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightboxImg" alt="">
+      </div>
+    </div>
 
     <div id="toastBox" class="toast-box"></div>
   </div>

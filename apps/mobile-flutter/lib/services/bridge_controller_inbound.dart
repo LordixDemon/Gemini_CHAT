@@ -1,6 +1,18 @@
 part of 'bridge_controller.dart';
 
 extension _BridgeControllerInbound on BridgeController {
+  void _updateActiveMachine(SavedMachine Function(SavedMachine current) updater) {
+    final cur = activeMachine;
+    if (cur == null) return;
+    final next = updater(cur);
+    activeMachine = next;
+    final idx = savedMachines.indexWhere((m) => m.machineId == next.machineId);
+    if (idx != -1) {
+      savedMachines[idx] = next;
+      unawaited(_persistMachines());
+    }
+  }
+
   void _resolveArtifactWaiter(String? fileName, String? content) {
     if (fileName != null && _artifactWaiters.containsKey(fileName)) {
       final bucket = _artifactWaiters[fileName]!;
@@ -221,22 +233,46 @@ extension _BridgeControllerInbound on BridgeController {
       case 'host.snapshot':
         final advertisedLan = (p['lanUrl'] ?? '').toString().trim();
         final advertisedCf = (p['cloudflareUrl'] ?? '').toString().trim();
+        final macList = p['macAddresses'] is List
+            ? (p['macAddresses'] as List)
+                  .map((e) => e.toString().trim())
+                  .where((s) => s.isNotEmpty)
+                  .toList()
+            : const <String>[];
+        final advertisedMac = macList.isNotEmpty ? macList.first : '';
         final curMachine = activeMachine;
         if (curMachine != null &&
             ((advertisedLan.isNotEmpty && advertisedLan != curMachine.lanUrl) ||
-                (advertisedCf.isNotEmpty && advertisedCf != curMachine.cloudflareUrl))) {
-          final updated = curMachine.copyWith(
-            lanUrl: advertisedLan.isNotEmpty ? advertisedLan : null,
-            cloudflareUrl: advertisedCf.isNotEmpty ? advertisedCf : null,
+                (advertisedCf.isNotEmpty && advertisedCf != curMachine.cloudflareUrl) ||
+                (advertisedMac.isNotEmpty && advertisedMac != curMachine.macAddress))) {
+          _updateActiveMachine(
+            (m) => m.copyWith(
+              lanUrl: advertisedLan.isNotEmpty ? advertisedLan : null,
+              cloudflareUrl: advertisedCf.isNotEmpty ? advertisedCf : null,
+              macAddress: advertisedMac.isNotEmpty ? advertisedMac : null,
+            ),
           );
-          activeMachine = updated;
-          final idx = savedMachines.indexWhere((m) => m.machineId == updated.machineId);
-          if (idx != -1) {
-            savedMachines[idx] = updated;
-            unawaited(_persistMachines());
-          }
         }
         if (p['approvalMode'] != null) approvalMode = p['approvalMode'].toString();
+        if (p['sessionApprovalModes'] is Map) {
+          sessionApprovalModes = Map<String, String>.fromEntries(
+            (p['sessionApprovalModes'] as Map).entries.map(
+              (e) => MapEntry(e.key.toString(), e.value.toString()),
+            ),
+          );
+        }
+        if (p['queuedMessages'] is List) {
+          bridgeQueuedMessages = (p['queuedMessages'] as List)
+              .whereType<Map>()
+              .map((e) => QueuedOutboundItem.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        if (p['schedules'] is List) {
+          scheduledTasks = (p['schedules'] as List)
+              .whereType<Map>()
+              .map((e) => ScheduledTaskItem.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
         if (p['defaultModel'] != null) selectedModel = p['defaultModel'].toString().trim();
         if (p['availableModels'] is List) {
           availableModels = (p['availableModels'] as List)
@@ -253,6 +289,16 @@ extension _BridgeControllerInbound on BridgeController {
           loadingSessions = false;
           sessionsFromCache = false;
           _updateWorkingTrackerAndNotify(sessions, notify: false);
+        }
+        if (p['lanPeers'] is List) {
+          lanPeers = (p['lanPeers'] as List)
+              .whereType<Map>()
+              .map((e) => LanPeerInfo.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+          if (newChatPeerId.isNotEmpty &&
+              !lanPeers.any((x) => x.peerId == newChatPeerId && x.isConnected)) {
+            newChatPeerId = '';
+          }
         }
         final resolvedHostModel = (p['resolvedDefaultModel'] ?? '').toString().trim();
         if (resolvedHostModel.isNotEmpty) {
@@ -359,11 +405,23 @@ extension _BridgeControllerInbound on BridgeController {
         }
         break;
 
+      case 'session.image.result':
+        if (reqId != null && _imageWaiters.containsKey(reqId)) {
+          final waiter = _imageWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete(p);
+        }
+        break;
+
       case 'chat.stop.result':
       case 'session.stopped':
         _stopResetTimer?.cancel();
         stoppingSession = false;
         final stoppedId = (p['conversationId'] ?? '').toString();
+        if (stoppedId == '*') {
+          _liveStreams.clear();
+        } else if (stoppedId.isNotEmpty) {
+          _liveStreams.remove(stoppedId);
+        }
         _markSessionStoppedLocally(stoppedId);
         if (stoppedId.isNotEmpty && stoppedId != '*') {
           pendingApprovals.removeWhere((a) => a.conversationId == stoppedId);
@@ -375,12 +433,32 @@ extension _BridgeControllerInbound on BridgeController {
         break;
 
       case 'session.detail.result':
+        if (reqId != null && _subagentDetailReqIds.remove(reqId)) {
+          loadingSubagentDetail = false;
+          final subDetail = p['detail'];
+          if (subDetail is Map) {
+            inspectingSubagentSteps = (subDetail['steps'] as List? ?? const [])
+                .whereType<Map>()
+                .map((e) => AgentStep.fromJson(Map<String, dynamic>.from(e)))
+                .toList();
+          }
+          _emitChange();
+          break;
+        }
         loadingOlderSteps = false;
         loadingSessionDetail = false;
         final detail = p['detail'];
         if (detail is Map) {
           final prevConvId = activeConversationId;
           final map = Map<String, dynamic>.from(detail);
+          if (map['subagents'] is List) {
+            activeSubagents = (map['subagents'] as List)
+                .whereType<Map>()
+                .map((e) => SessionSummary.fromJson(Map<String, dynamic>.from(e)))
+                .toList();
+          } else {
+            activeSubagents = [];
+          }
           final summary = map['summary'] is Map
               ? SessionSummary.fromJson(Map<String, dynamic>.from(map['summary'] as Map))
               : null;
@@ -426,6 +504,9 @@ extension _BridgeControllerInbound on BridgeController {
 
       case 'session.steps_delta':
         final deltaConvId = p['conversationId']?.toString();
+        if (deltaConvId != null && deltaConvId.isNotEmpty) {
+          _liveStreams.remove(deltaConvId);
+        }
         if (p['summary'] is Map) {
           final summary = SessionSummary.fromJson(Map<String, dynamic>.from(p['summary'] as Map));
           if (summary.id == activeConversationId && summary.model.trim().isNotEmpty) {
@@ -705,6 +786,139 @@ extension _BridgeControllerInbound on BridgeController {
         _emitChange();
         break;
 
+      case 'peers.updated':
+      case 'peers.list.result':
+      case 'peers.pair.result':
+      case 'peers.remove.result':
+        if (p['peers'] is List) {
+          lanPeers = (p['peers'] as List)
+              .whereType<Map>()
+              .map((e) => LanPeerInfo.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+          if (newChatPeerId.isNotEmpty &&
+              !lanPeers.any((x) => x.peerId == newChatPeerId && x.isConnected)) {
+            newChatPeerId = '';
+          }
+          _emitChange();
+        }
+        break;
+
+      case 'session.stream_chunk':
+        final sConvId = (p['conversationId'] ?? '').toString().trim();
+        final sKind = (p['kind'] ?? '').toString().trim();
+        final sText = (p['text'] ?? '').toString();
+        if (sConvId.isNotEmpty && sText.isNotEmpty) {
+          final prevStream = _liveStreams[sConvId] ?? const LiveStreamState();
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (sKind == 'thought') {
+            _liveStreams[sConvId] = LiveStreamState(
+              thinking: '${prevStream.thinking}$sText',
+              message: prevStream.message,
+              lastTool: prevStream.lastTool,
+              updatedAtMs: nowMs,
+            );
+          } else if (sKind == 'message') {
+            _liveStreams[sConvId] = LiveStreamState(
+              thinking: prevStream.thinking,
+              message: '${prevStream.message}$sText',
+              lastTool: prevStream.lastTool,
+              updatedAtMs: nowMs,
+            );
+          } else if (sKind == 'tool') {
+            _liveStreams[sConvId] = LiveStreamState(
+              thinking: prevStream.thinking,
+              message: prevStream.message,
+              lastTool: sText,
+              updatedAtMs: nowMs,
+            );
+          }
+          if (sConvId == activeConversationId) {
+            _emitChange();
+          }
+        }
+        break;
+
+      case 'workspace.search_files.result':
+        searchingMentions = false;
+        mentionSuggestions = (p['files'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => WorkspaceFileEntry.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        _emitChange();
+        break;
+
+      case 'session.set_approval_mode.result':
+      case 'session.approval_mode.updated':
+        if (p['sessionApprovalModes'] is Map) {
+          sessionApprovalModes = Map<String, String>.fromEntries(
+            (p['sessionApprovalModes'] as Map).entries.map(
+              (e) => MapEntry(e.key.toString(), e.value.toString()),
+            ),
+          );
+          _emitChange();
+        }
+        break;
+
+      case 'session.subagents.result':
+        loadingSubagents = false;
+        final sParent = (p['conversationId'] ?? '').toString();
+        if (sParent.isEmpty || sParent == activeConversationId) {
+          activeSubagents = (p['subagents'] as List? ?? const [])
+              .whereType<Map>()
+              .map((e) => SessionSummary.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        _emitChange();
+        break;
+
+      case 'queue.list.result':
+      case 'queue.update.result':
+      case 'queue.cancel.result':
+      case 'queue.updated':
+        if (p['items'] is List) {
+          bridgeQueuedMessages = (p['items'] as List)
+              .whereType<Map>()
+              .map((e) => QueuedOutboundItem.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+          _emitChange();
+        }
+        break;
+
+      case 'schedules.list.result':
+      case 'schedules.create.result':
+      case 'schedules.toggle.result':
+      case 'schedules.delete.result':
+      case 'schedules.run.result':
+      case 'schedules.updated':
+        loadingSchedules = false;
+        if (p['schedules'] is List) {
+          scheduledTasks = (p['schedules'] as List)
+              .whereType<Map>()
+              .map((e) => ScheduledTaskItem.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        _emitChange();
+        break;
+
+      case 'host.telemetry.result':
+        loadingTelemetry = false;
+        if (p['ok'] == true) {
+          final info = HostTelemetryInfo.fromJson(p);
+          hostTelemetry = info;
+          if (info.macAddresses.isNotEmpty &&
+              info.macAddresses.first != activeMachine?.macAddress) {
+            _updateActiveMachine((m) => m.copyWith(macAddress: info.macAddresses.first));
+          }
+        }
+        _emitChange();
+        break;
+
+      case 'env.list.result':
+        loadingEnvironment = false;
+        agentEnvironment = AgentEnvironmentInfo.fromJson(p);
+        _emitChange();
+        break;
+
       case 'error':
         terminalBusy = false;
         loadingOlderSteps = false;
@@ -712,6 +926,10 @@ extension _BridgeControllerInbound on BridgeController {
         loadingSessions = false;
         if (reqId != null && _uploadWaiters.containsKey(reqId)) {
           final waiter = _uploadWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete(null);
+        }
+        if (reqId != null && _imageWaiters.containsKey(reqId)) {
+          final waiter = _imageWaiters.remove(reqId)!;
           if (!waiter.isCompleted) waiter.complete(null);
         }
         if (reqId != null && reqId.isNotEmpty && _pendingPrompts.any((x) => x.reqId == reqId)) {

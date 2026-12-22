@@ -1,12 +1,12 @@
-import 'dart:io' show Platform;
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import 'agent_env_sheet.dart';
+import 'schedules_sheet.dart';
+import 'sheet_chrome.dart';
 
 class SessionsView extends StatefulWidget {
   final BridgeController controller;
@@ -96,16 +96,7 @@ class _SessionsViewState extends State<SessionsView> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: TelemetryColors.borderStrong,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                ),
-              ),
+              const SheetDragHandle(),
               const SizedBox(height: 12),
               Text(
                 TelemetryFormatters.cleanSessionTitle(sess.title),
@@ -186,10 +177,74 @@ class _SessionsViewState extends State<SessionsView> {
     final isOffline = ctrl.phase != ConnectionPhase.connected;
     final cleanHost = TelemetryFormatters.cleanMachineName(ctrl.activeMachine?.machineName ?? 'ПК');
     final hasConnError = ctrl.lastError != null && ctrl.lastError!.isNotEmpty;
-    final inTest = !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+    final inTest = isFlutterTestRuntime;
 
     return Column(
       children: [
+        if (ctrl.savedMachines.length > 1)
+          SizedBox(
+            height: 44,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+              itemCount: ctrl.savedMachines.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (_, idx) {
+                final m = ctrl.savedMachines[idx];
+                final isCurrent = ctrl.activeMachine?.machineId == m.machineId;
+                final lanOk = ctrl.machineLanReachable[m.machineId] == true;
+                return InkWell(
+                  borderRadius: BorderRadius.circular(11),
+                  onTap: isCurrent
+                      ? null
+                      : () {
+                          HapticFeedback.selectionClick();
+                          ctrl.connectToMachine(m);
+                        },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: isCurrent
+                          ? TelemetryColors.accent.withValues(alpha: 0.16)
+                          : TelemetryColors.bgPanel,
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(
+                        color: isCurrent
+                            ? TelemetryColors.accent.withValues(alpha: 0.5)
+                            : TelemetryColors.border,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: (isCurrent && ctrl.phase == ConnectionPhase.connected) || lanOk
+                                ? TelemetryColors.live
+                                : TelemetryColors.textDim,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Text(
+                          TelemetryFormatters.cleanMachineName(m.machineName),
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+                            color: isCurrent
+                                ? TelemetryColors.textPrimary
+                                : TelemetryColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
         // Search + New Session Bar
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
@@ -321,114 +376,44 @@ class _SessionsViewState extends State<SessionsView> {
                       },
                     ),
                   ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: _FilterChipPill(
+                    icon: Icons.schedule_rounded,
+                    iconColor: TelemetryColors.cyan,
+                    label: ctrl.scheduledTasks.isEmpty
+                        ? 'Расписание'
+                        : 'Расписание (${ctrl.scheduledTasks.length})',
+                    active: false,
+                    onTap: () => showSchedulesSheet(context, ctrl),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: _FilterChipPill(
+                    icon: Icons.memory_rounded,
+                    iconColor: TelemetryColors.accentBright,
+                    label: 'Среда',
+                    active: false,
+                    onTap: () => showAgentEnvironmentSheet(context, ctrl),
+                  ),
+                ),
               ],
             ),
           ),
 
-        if (hasConnError && (filtered.isNotEmpty || !isOffline))
-          Container(
-            margin: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-            padding: const EdgeInsets.fromLTRB(12, 9, 10, 9),
-            decoration: BoxDecoration(
-              color: TelemetryColors.danger.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: TelemetryColors.danger.withValues(alpha: 0.4)),
-            ),
-            child: Row(
-              children: [
-                const Icon(Icons.error_outline_rounded, size: 17, color: TelemetryColors.danger),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (isOffline && ctrl.sessionsFromCache)
-                        const Text(
-                          'Показан кэш (офлайн)',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: TelemetryColors.warn,
-                          ),
-                        ),
-                      Text(
-                        ctrl.lastError!,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12, color: TelemetryColors.textPrimary),
-                      ),
-                    ],
-                  ),
-                ),
-                if (isOffline) ...[
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      foregroundColor: TelemetryColors.accentBright,
-                    ),
-                    onPressed: ctrl.reconnectNow,
-                    child: const Text('Повторить', style: TextStyle(fontSize: 12)),
-                  ),
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      foregroundColor: TelemetryColors.textSecondary,
-                    ),
-                    onPressed: ctrl.disconnect,
-                    child: const Text('Сменить ПК', style: TextStyle(fontSize: 12)),
-                  ),
-                ] else
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
-                    onPressed: ctrl.clearError,
-                    icon: const Icon(
-                      Icons.close_rounded,
-                      size: 16,
-                      color: TelemetryColors.textSecondary,
-                    ),
-                  ),
-              ],
-            ),
-          )
-        else if (!hasConnError && (isOffline || ctrl.loadingSessions) && filtered.isNotEmpty)
-          Container(
-            margin: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: TelemetryColors.bgPanel,
-              borderRadius: BorderRadius.circular(11),
-              border: Border.all(color: TelemetryColors.borderStrong),
-            ),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    value: inTest ? 0.65 : null,
-                    color: TelemetryColors.accentBright,
-                  ),
-                ),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Text(
-                    isOffline && ctrl.sessionsFromCache
-                        ? 'Показан кэш · Подключение к $cleanHost…'
-                        : (isOffline
-                              ? 'Подключение к $cleanHost…'
-                              : 'Обновление списка чатов…'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, color: TelemetryColors.textSecondary),
-                  ),
-                ),
-              ],
-            ),
+        if ((hasConnError || isOffline || ctrl.loadingSessions) &&
+            (filtered.isNotEmpty || !isOffline))
+          _StableConnectionStrip(
+            isOffline: isOffline,
+            hasConnError: hasConnError,
+            sessionsFromCache: ctrl.sessionsFromCache,
+            cleanHost: cleanHost,
+            rawError: ctrl.lastError,
+            inTest: inTest,
+            onRetry: ctrl.reconnectNow,
+            onSwitchHost: ctrl.disconnect,
+            onDismissError: ctrl.clearError,
           ),
 
         Expanded(
@@ -472,7 +457,9 @@ class _SessionsViewState extends State<SessionsView> {
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 32),
                           child: Text(
-                            ctrl.lastError!,
+                            TelemetryFormatters.compactConnectionError(ctrl.lastError),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.center,
                             style: const TextStyle(fontSize: 12.5, color: TelemetryColors.textSecondary),
                           ),
@@ -837,6 +824,12 @@ class _SessionTile extends StatelessWidget {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
+                    if (session.isRemotePeer && session.hostName.isNotEmpty)
+                      _MetaPill(
+                        icon: Icons.lan_rounded,
+                        label: session.hostName,
+                        accent: TelemetryColors.live,
+                      ),
                     if (session.workspaceName.isNotEmpty)
                       _MetaPill(
                         icon: Icons.folder_outlined,
@@ -858,6 +851,17 @@ class _SessionTile extends StatelessWidget {
                         icon: Icons.description_outlined,
                         label: '${session.artifactCount} док.',
                         accent: TelemetryColors.accentBright,
+                      ),
+                    if (session.subagentCount > 0)
+                      _MetaPill(
+                        icon: Icons.account_tree_outlined,
+                        label: '${session.subagentCount} субаг.',
+                        accent: TelemetryColors.cyan,
+                      ),
+                    if (session.tokens != null && session.tokens!.contextTokens > 0)
+                      _MetaPill(
+                        icon: Icons.data_usage_rounded,
+                        label: '${(session.tokens!.contextTokens / 1000).round()}k tok',
                       ),
                     if (session.hasPendingQuestion)
                       const _MetaPill(
@@ -908,6 +912,152 @@ class _MetaPill extends StatelessWidget {
             label,
             style: TextStyle(fontSize: 11, color: c, fontWeight: FontWeight.w500),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StableConnectionStrip extends StatelessWidget {
+  final bool isOffline;
+  final bool hasConnError;
+  final bool sessionsFromCache;
+  final String cleanHost;
+  final String? rawError;
+  final bool inTest;
+  final VoidCallback onRetry;
+  final VoidCallback onSwitchHost;
+  final VoidCallback onDismissError;
+
+  const _StableConnectionStrip({
+    required this.isOffline,
+    required this.hasConnError,
+    required this.sessionsFromCache,
+    required this.cleanHost,
+    required this.rawError,
+    required this.inTest,
+    required this.onRetry,
+    required this.onSwitchHost,
+    required this.onDismissError,
+  });
+
+  void _showErrorDetails(BuildContext context) {
+    final err = rawError?.trim() ?? '';
+    if (err.isEmpty) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Ошибка подключения'),
+        content: SelectableText(
+          err,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Закрыть'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              onRetry();
+            },
+            child: const Text('Повторить'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = hasConnError ? TelemetryColors.danger : TelemetryColors.accentBright;
+    final prefix = (isOffline && sessionsFromCache) ? 'Кэш · ' : '';
+    final label = hasConnError
+        ? '$prefix${TelemetryFormatters.compactConnectionError(rawError)}'
+        : (isOffline
+              ? '$prefixПодключение к $cleanHost…'
+              : 'Обновление списка чатов…');
+
+    return Container(
+      height: 44,
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+      padding: const EdgeInsets.only(left: 12, right: 6),
+      decoration: BoxDecoration(
+        color: hasConnError
+            ? TelemetryColors.danger.withValues(alpha: 0.11)
+            : TelemetryColors.bgPanel,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: hasConnError
+              ? TelemetryColors.danger.withValues(alpha: 0.38)
+              : TelemetryColors.borderStrong,
+        ),
+      ),
+      child: Row(
+        children: [
+          if (hasConnError)
+            Icon(Icons.error_outline_rounded, size: 16, color: accent)
+          else
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                value: inTest ? 0.65 : null,
+                color: accent,
+              ),
+            ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: InkWell(
+              onTap: hasConnError ? () => _showErrorDetails(context) : null,
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: hasConnError
+                      ? const Color(0xFFFECDD3)
+                      : TelemetryColors.textSecondary,
+                ),
+              ),
+            ),
+          ),
+          if (isOffline) ...[
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                minimumSize: const Size(0, 34),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                foregroundColor: TelemetryColors.accentBright,
+              ),
+              onPressed: onRetry,
+              child: const Text('Повтор', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                minimumSize: const Size(0, 34),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                foregroundColor: TelemetryColors.textSecondary,
+              ),
+              onPressed: onSwitchHost,
+              child: const Text('ПК', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+            ),
+          ] else if (hasConnError)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              onPressed: onDismissError,
+              icon: const Icon(
+                Icons.close_rounded,
+                size: 16,
+                color: TelemetryColors.textSecondary,
+              ),
+            ),
         ],
       ),
     );

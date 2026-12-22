@@ -5,7 +5,7 @@
  * from Language Server / ACP routing.
  */
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -259,5 +259,89 @@ export class WorkspaceOps {
         });
       });
     });
+  }
+
+  /**
+   * Searches files & directories inside `workspacePath` for composer `@`-mention autocomplete.
+   */
+  searchFiles(query = '', workspacePath = '', limit = 25) {
+    const cwd = this.resolveWorkspace(workspacePath);
+    const q = String(query || '').trim().toLowerCase();
+    const maxResults = Math.max(1, Math.min(50, Number(limit) || 25));
+    const IGNORED_DIRS = new Set([
+      '.git',
+      'node_modules',
+      '.dart_tool',
+      'build',
+      'dist',
+      '.next',
+      'target',
+      '.antigravity-uploads',
+      '.gradle',
+      '.idea',
+    ]);
+    const candidates = [];
+    const maxScan = 2500;
+    let scanned = 0;
+
+    const walk = (dir, relPrefix, depth) => {
+      if (scanned >= maxScan || depth > 6) return;
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (scanned >= maxScan) break;
+        const name = entry.name;
+        if (!name || name === '.' || name === '..') continue;
+        if (entry.isDirectory() && IGNORED_DIRS.has(name)) continue;
+        if (name.startsWith('.') && name !== '.env.example' && !name.startsWith('.gemini')) {
+          if (entry.isDirectory()) continue;
+        }
+        scanned += 1;
+        const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+        const lowerName = name.toLowerCase();
+        const lowerPath = relPath.toLowerCase();
+        let score = 0;
+        if (!q) {
+          score = entry.isDirectory() ? 2 : 3;
+        } else if (lowerName === q) {
+          score = 100;
+        } else if (lowerName.startsWith(q)) {
+          score = 80;
+        } else if (lowerName.includes(q)) {
+          score = 60;
+        } else if (lowerPath.includes(q)) {
+          score = 40;
+        }
+        if (score > 0) {
+          candidates.push({
+            path: relPath,
+            name,
+            isDir: entry.isDirectory(),
+            score,
+          });
+        }
+        if (entry.isDirectory()) {
+          walk(join(dir, name), relPath, depth + 1);
+        }
+      }
+    };
+
+    walk(cwd, '', 0);
+    candidates.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.path.length !== b.path.length) return a.path.length - b.path.length;
+      return a.path.localeCompare(b.path);
+    });
+
+    return {
+      ok: true,
+      workspace: cwd,
+      query,
+      files: candidates.slice(0, maxResults).map(({ path, name, isDir }) => ({ path, name, isDir })),
+    };
   }
 }

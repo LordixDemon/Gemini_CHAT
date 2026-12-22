@@ -36,17 +36,28 @@ import {
 import { upgradeToWebSocket } from './rfc6455-ws.mjs';
 import { dispatchClientRpc } from './rpc-router.mjs';
 import { LanDiscoveryBeacon } from './lan-discovery-beacon.mjs';
+import { PeerFederationManager, parseFederatedId } from './peer-federation.mjs';
+import { ScheduleManager } from './schedule-manager.mjs';
+import {
+  collectMacAddresses,
+  getHostTelemetry,
+  inspectAgentEnvironment,
+  sendWakeOnLan,
+} from './host-telemetry.mjs';
 
 const _currentDir =
   typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
     ? dirname(fileURLToPath(import.meta.url))
     : process.cwd();
 
+const CONV_ID_RE = /^[a-z0-9-]{8,64}$/i;
+
 const STATIC_PWA_ROUTES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app', ['index.html', 'text/html; charset=utf-8']],
   ['/pair', ['index.html', 'text/html; charset=utf-8']],
   ['/manifest.json', ['manifest.json', 'application/manifest+json; charset=utf-8']],
+  ['/sw.js', ['sw.js', 'application/javascript; charset=utf-8']],
   ['/client/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/client/app.js', ['app.js', 'application/javascript; charset=utf-8']],
 ]);
@@ -85,6 +96,8 @@ export class BridgeServer extends EventEmitter {
     this.auth = new AuthManager({ stateDir: opts.stateDir });
     this.brain = new BrainWatcher({ brainRoots: opts.brainRoots });
     this._acpScanTimer = null;
+    this._acpPendingConvIds = new Set();
+    this._acpPendingForceAll = false;
     this.driver = new AgentDriver({
       defaultWorkspace: opts.defaultWorkspace,
       agentApiPath: opts.agentApiPath,
@@ -93,17 +106,51 @@ export class BridgeServer extends EventEmitter {
       acpIdleTimeoutMs: opts.acpIdleTimeoutMs,
       stateDir: this.auth.stateDir,
       isSessionStopped: (sid) => Boolean(this.approvals?.isConversationStopped(sid)),
-      onTurnActivity: () => {
+      onTurnActivity: (info) => {
+        const sid =
+          typeof info === 'string'
+            ? info.trim()
+            : String(info?.sessionId || info?.conversationId || '').trim();
+        if (sid && CONV_ID_RE.test(sid)) {
+          this._acpPendingConvIds.add(sid);
+        } else {
+          this._acpPendingForceAll = true;
+        }
         if (this._acpScanTimer) return;
         this._acpScanTimer = setTimeout(() => {
           this._acpScanTimer = null;
-          this.brain.scanNow(true);
+          const ids = [...this._acpPendingConvIds];
+          const forceAll = this._acpPendingForceAll;
+          this._acpPendingConvIds.clear();
+          this._acpPendingForceAll = false;
+          if (!forceAll && ids.length === 1) {
+            this.brain.scanNow(true, { full: false, onlyConvId: ids[0] });
+          } else {
+            this.brain.scanNow(true, { full: false });
+          }
         }, 200);
         this._acpScanTimer.unref?.();
       },
+      onSessionUpdate: (params) => this._handleAcpStreamUpdate(params),
     });
+    this.geminiDir = opts.geminiDir || '';
     this.changes = new ChangeTracker();
     this.cloudflare = new CloudflareConnector();
+    this.schedules = new ScheduleManager({
+      stateDir: this.auth.stateDir,
+      executeTask: async (task) => {
+        const res = await this.driver.createConversation(task.prompt, {
+          workspaceHint: task.workspace || this.driver.defaultWorkspace,
+          model: task.model || this.auth.getSettings().defaultModel || '',
+          turbo: task.turbo !== false,
+        });
+        if (task.turbo !== false && res?.conversationId) {
+          this.approvals?.markConversationTurbo?.(res.conversationId);
+        }
+        this.brain.scheduleScan(1200, { emitEvents: true, full: true });
+        return res;
+      },
+    });
 
     this.driver.onQueueFlushed = ({ conversationId, result }) => {
       this.broadcast(
@@ -113,8 +160,15 @@ export class BridgeServer extends EventEmitter {
           flushedFromQueue: true,
         }),
       );
-      const scanTimer = setTimeout(() => this.brain.scanNow(true), 400);
-      scanTimer.unref?.();
+      if (typeof conversationId === 'string' && CONV_ID_RE.test(conversationId)) {
+        this.brain.scheduleScan(400, {
+          emitEvents: true,
+          full: false,
+          onlyConvId: conversationId,
+        });
+      } else {
+        this.brain.scheduleScan(400, { emitEvents: true, full: true });
+      }
     };
 
     this.lanPeers = new Set(); // Set<WsPeer>
@@ -133,6 +187,7 @@ export class BridgeServer extends EventEmitter {
       ? new LanDiscoveryBeacon({
           udpPort: typeof opts.discoveryPort === 'number' ? opts.discoveryPort : undefined,
           enableMdns: opts.enableMdns ?? (this.requestedPort !== 0 && process.platform === 'darwin'),
+          stateDir: this.auth.stateDir,
           getInfo: () => ({
             machineId: this.auth.state.machineId,
             machineName: this.auth.state.machineName,
@@ -152,7 +207,6 @@ export class BridgeServer extends EventEmitter {
         Date.now() - this._lastMobileSeenAtMs <= 30_000,
       getFallbackQuestions: ({ conversationId }) => {
         if (!conversationId || conversationId === 'global') return [];
-        this.brain.scanNow(false);
         const detail = this.brain.getSessionDetail(conversationId, 15);
         const steps = detail?.steps || [];
         for (let i = steps.length - 1; i >= 0; i--) {
@@ -170,6 +224,16 @@ export class BridgeServer extends EventEmitter {
     });
 
     this.httpServer = null;
+    this.enablePeerFederation = opts.enablePeerFederation !== false;
+    this.peers = new PeerFederationManager({
+      stateDir: this.auth.stateDir,
+      getSelfInfo: () => ({
+        machineId: this.auth.state.machineId,
+        machineName: this.auth.state.machineName,
+      }),
+      discoveryUdpPort: typeof opts.discoveryPort === 'number' ? opts.discoveryPort : undefined,
+      autoReconnect: opts.autoReconnectPeers !== false,
+    });
     this._wireEvents();
   }
 
@@ -214,6 +278,44 @@ export class BridgeServer extends EventEmitter {
     return ok;
   }
 
+  _handleAcpStreamUpdate(params) {
+    const conversationId = String(params?.sessionId || '').trim();
+    if (!conversationId) return;
+    const upd = params?.update || params;
+    const kindRaw = String(upd?.sessionUpdate || upd?.type || '').toLowerCase();
+    let kind = '';
+    let text = '';
+    if (kindRaw.includes('thought')) {
+      kind = 'thought';
+      text = String(upd?.content?.text ?? upd?.text ?? '');
+    } else if (kindRaw.includes('message') || kindRaw.includes('chunk')) {
+      kind = 'message';
+      text = String(upd?.content?.text ?? upd?.text ?? '');
+    } else if (kindRaw.includes('tool_call')) {
+      kind = 'tool';
+      text = String(upd?.title || upd?.name || upd?.toolName || upd?.status || 'Executing tool...');
+    }
+    if (!kind || !text) return;
+    this.broadcast(
+      createEnvelope('session.stream_chunk', {
+        conversationId,
+        kind,
+        text,
+        ts: Date.now(),
+      }),
+    );
+  }
+
+  _getMergedSessions(limit = 50, includeFederated = true, precomputedLocal = null) {
+    const local = precomputedLocal ?? this.brain.listSessions(limit);
+    if (!includeFederated || !this.peers) return local;
+    const remote = this.peers.listFederatedSessions();
+    if (remote.length === 0) return local;
+    return [...local, ...remote]
+      .sort((a, b) => (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0))
+      .slice(0, limit);
+  }
+
   _rpcServices() {
     return {
       brain: this.brain,
@@ -221,6 +323,17 @@ export class BridgeServer extends EventEmitter {
       approvals: this.approvals,
       changes: this.changes,
       auth: this.auth,
+      peers: this.peers,
+      schedules: this.schedules,
+      getMergedSessions: (limit, includeFederated) =>
+        this._getMergedSessions(limit, includeFederated),
+      getHostTelemetry: () => getHostTelemetry(),
+      sendWakeOnLan: (mac, broadcastIp, port) => sendWakeOnLan(mac, broadcastIp, port),
+      inspectEnvironment: (wsPath) =>
+        inspectAgentEnvironment({
+          geminiDir: this.geminiDir,
+          workspacePath: wsPath || this.driver.defaultWorkspace,
+        }),
       getConnectedDevicesSummary: () => this.getConnectedDevicesSummary(),
       revokeDevice: (deviceId) => this.revokePairedDevice(deviceId),
       broadcast: (envelope) => this.broadcast(envelope),
@@ -240,18 +353,65 @@ export class BridgeServer extends EventEmitter {
 
   _wireEvents() {
     this.brain.on('sessions_updated', (sessions) => {
+      const activeIds = new Set();
       let anyFinished = false;
       for (const s of sessions) {
+        activeIds.add(s.id);
         const prev = this._prevSessionStatus.get(s.id);
+        this._prevSessionStatus.delete(s.id);
         this._prevSessionStatus.set(s.id, s.status);
         if (prev === 'working' && s.status === 'idle') {
           anyFinished = true;
         }
       }
+      if (this._prevSessionStatus.size > 200) {
+        for (const k of [...this._prevSessionStatus.keys()]) {
+          if (this._prevSessionStatus.size <= 200) break;
+          if (!activeIds.has(k)) {
+            this._prevSessionStatus.delete(k);
+          }
+        }
+      }
       if (anyFinished) {
         this._completeTaskAndSaveAll();
       }
-      this.broadcast(createEnvelope('sessions.updated', { sessions }));
+      // Send local-only sessions to peer bridges (anti-loop) and merged sessions to end clients
+      this.broadcast(
+        createEnvelope('sessions.updated', {
+          sessions: this._getMergedSessions(50, true, sessions),
+        }),
+        { excludeFederationPeers: true },
+      );
+      this.broadcast(createEnvelope('sessions.updated', { sessions }), {
+        onlyFederationPeers: true,
+      });
+    });
+
+    this.peers.on('sessions_updated', () => {
+      this.broadcast(
+        createEnvelope('sessions.updated', { sessions: this._getMergedSessions(50, true) }),
+        { excludeFederationPeers: true },
+      );
+      this.emit('status_changed', this.getControlStatus());
+    });
+
+    this.peers.on('peers_updated', (lanPeers) => {
+      this.broadcast(createEnvelope('peers.updated', { peers: lanPeers }), {
+        excludeFederationPeers: true,
+      });
+      this.emit('status_changed', this.getControlStatus());
+    });
+
+    this.peers.on('peer_event', (envelope) => {
+      this.broadcast(envelope, { excludeFederationPeers: true });
+      if (
+        envelope.type === 'approval.requested' ||
+        envelope.type === 'approval.resolved' ||
+        envelope.type === 'question.requested' ||
+        envelope.type === 'question.resolved'
+      ) {
+        this.emit('status_changed', this.getControlStatus());
+      }
     });
 
     this.brain.on('steps_delta', (delta) => {
@@ -279,12 +439,20 @@ export class BridgeServer extends EventEmitter {
     });
 
     this.changes.on('changes_updated', (files) => {
-      this.broadcast(createEnvelope('changes.updated', { files }));
+      this.broadcast(createEnvelope('changes.updated', { files }), {
+        excludeFederationPeers: true,
+      });
       this.emit('status_changed', this.getControlStatus());
     });
 
     this.cloudflare.on('state_changed', () => {
       this.emit('status_changed', this.getControlStatus());
+    });
+
+    this.schedules.on('updated', (items) => {
+      this.broadcast(createEnvelope('schedules.updated', { schedules: items }), {
+        excludeFederationPeers: true,
+      });
     });
 
     this.cloudflare.on('edge_message', (env) => {
@@ -309,6 +477,7 @@ export class BridgeServer extends EventEmitter {
     if (this.httpServer) return this.getControlStatus();
 
     this.brain.start();
+    this.schedules.start();
 
     this.httpServer = createServer((req, res) => {
       this._handleHttp(req, res).catch((err) => {
@@ -333,6 +502,9 @@ export class BridgeServer extends EventEmitter {
     this.auth.writeRuntimeDiscovery(this.port);
     if (this.beacon) {
       await this.beacon.start();
+    }
+    if (this.enablePeerFederation) {
+      this.peers.start();
     }
 
     const settings = this.auth.getSettings();
@@ -366,14 +538,18 @@ export class BridgeServer extends EventEmitter {
       clearTimeout(this._acpScanTimer);
       this._acpScanTimer = null;
     }
+    this._acpPendingConvIds?.clear();
+    this._acpPendingForceAll = false;
     if (this._wsHeartbeatTimer) {
       clearInterval(this._wsHeartbeatTimer);
       this._wsHeartbeatTimer = null;
     }
     if (this.beacon) {
-      this.beacon.stop();
+      await this.beacon.stop();
     }
+    this.peers.stop();
     await this.driver.shutdown();
+    this.schedules.stop();
     this.brain.stop();
     this.changes.clearTimers();
     this.cloudflare.stop();
@@ -391,12 +567,29 @@ export class BridgeServer extends EventEmitter {
     }
   }
 
-  broadcast(envelope) {
-    const raw = JSON.stringify(envelope);
+  broadcast(envelope, { excludeFederationPeers = false, onlyFederationPeers = false } = {}) {
+    let hasLanTarget = false;
     for (const peer of this.lanPeers) {
-      peer.sendText(raw);
+      const isFed = Boolean(peer?.meta?.isFederationPeer);
+      if (excludeFederationPeers && isFed) continue;
+      if (onlyFederationPeers && !isFed) continue;
+      hasLanTarget = true;
+      break;
     }
-    this.cloudflare.sendToEdge(envelope);
+    const sendEdge = !onlyFederationPeers && this.cloudflare.isEdgeWsConnected();
+    if (!hasLanTarget && !sendEdge) return;
+    const raw = JSON.stringify(envelope);
+    if (hasLanTarget) {
+      for (const peer of this.lanPeers) {
+        const isFed = Boolean(peer?.meta?.isFederationPeer);
+        if (excludeFederationPeers && isFed) continue;
+        if (onlyFederationPeers && !isFed) continue;
+        peer.sendText(raw);
+      }
+    }
+    if (sendEdge) {
+      this.cloudflare.sendToEdge(envelope);
+    }
   }
 
   getPrimaryLanIp() {
@@ -446,6 +639,7 @@ export class BridgeServer extends EventEmitter {
       transport: 'lan',
       remoteAddress: p.meta.remoteAddress,
     }));
+    const localSessions = this.brain.listSessions(40);
 
     return {
       ok: true,
@@ -473,16 +667,27 @@ export class BridgeServer extends EventEmitter {
       },
       pairedDevices: this.auth.listDevices(),
       defaultModel: settings.defaultModel || '',
-      resolvedDefaultModel: this._resolveDefaultModel(settings, this.brain.listSessions(20)),
+      resolvedDefaultModel: this._resolveDefaultModel(settings, localSessions),
       availableModels: this.driver.getCachedModels(),
-      pendingApprovals: this.approvals.listPending(),
-      pendingQuestions: this.approvals.listPendingQuestions(),
+      pendingApprovals: [
+        ...this.approvals.listPending(),
+        ...this.peers.listFederatedApprovals(),
+      ],
+      pendingQuestions: [
+        ...this.approvals.listPendingQuestions(),
+        ...this.peers.listFederatedQuestions(),
+      ],
       pendingChanges: this.changes.listPending(),
       registeredHosts: this.driver.getRegisteredHostsSummary(),
+      lanPeers: this.peers.listPeers(),
       lastTaskCompletedAt: this.lastTaskCompletedAt,
       lastStopRequestedAt: this.lastStopRequestedAt,
       recentApprovals: this.approvals.listHistory(10),
-      sessions: this.brain.listSessions(20),
+      sessions: this._getMergedSessions(40, true, localSessions),
+      workspaces: this.driver.listWorkspaces(localSessions),
+      activeWorkspace: this.driver.defaultWorkspace,
+      macAddresses: collectMacAddresses(),
+      schedulesCount: this.schedules.list().length,
     };
   }
 
@@ -500,10 +705,14 @@ export class BridgeServer extends EventEmitter {
     return concrete?.id || '';
   }
 
-  getSnapshotPayload() {
-    const sessions = this.brain.listSessions(40);
+  getSnapshotPayload({ includeFederated = true } = {}) {
+    const localSessions = this.brain.listSessions(40);
+    const sessions = includeFederated
+      ? this._getMergedSessions(50, true, localSessions)
+      : localSessions;
     const cfState = this.cloudflare.getState();
     const settings = this.auth.getSettings();
+    const macAddresses = collectMacAddresses();
     return {
       machineId: this.auth.state.machineId,
       machineName: this.auth.state.machineName,
@@ -511,15 +720,29 @@ export class BridgeServer extends EventEmitter {
       cloudflareUrl:
         cfState.publicPairBaseUrl || cfState.edgeUrl || settings.cloudflareEdgeUrl || '',
       approvalMode: settings.approvalMode || 'ask-mobile',
+      sessionApprovalModes: includeFederated
+        ? {
+            ...this.approvals.listSessionApprovalModes(),
+            ...this.peers.listFederatedSessionApprovalModes(),
+          }
+        : this.approvals.listSessionApprovalModes(),
       defaultModel: settings.defaultModel || '',
-      resolvedDefaultModel: this._resolveDefaultModel(settings, sessions),
+      resolvedDefaultModel: this._resolveDefaultModel(settings, localSessions),
       availableModels: this.driver.getCachedModels(),
       sessions,
-      workspaces: this.driver.listWorkspaces(sessions),
+      lanPeers: includeFederated ? this.peers.listPeers() : [],
+      workspaces: this.driver.listWorkspaces(localSessions),
       activeWorkspace: this.driver.defaultWorkspace,
-      pendingApprovals: this.approvals.listPending(),
-      pendingQuestions: this.approvals.listPendingQuestions(),
+      pendingApprovals: includeFederated
+        ? [...this.approvals.listPending(), ...this.peers.listFederatedApprovals()]
+        : this.approvals.listPending(),
+      pendingQuestions: includeFederated
+        ? [...this.approvals.listPendingQuestions(), ...this.peers.listFederatedQuestions()]
+        : this.approvals.listPendingQuestions(),
       pendingChanges: this.changes.listPending(),
+      queuedMessages: this.driver.listQueuedMessages(),
+      schedules: this.schedules.list(),
+      macAddresses,
     };
   }
 
@@ -597,16 +820,79 @@ export class BridgeServer extends EventEmitter {
     return sendJson(res, 404, { ok: false, error: 'Not found' });
   }
 
+  async _serveImageRequest(res, url) {
+    const rawPath = url.searchParams.get('path') || '';
+    const convId = url.searchParams.get('conversationId') || '';
+    const explicitPeer = (url.searchParams.get('peerId') || '').trim();
+    const targetPeer =
+      (explicitPeer && this.peers.hasPeer(explicitPeer) ? explicitPeer : '') ||
+      (parseFederatedId(convId)?.peerId && this.peers.hasPeer(parseFederatedId(convId).peerId)
+        ? parseFederatedId(convId).peerId
+        : '');
+
+    let img;
+    if (targetPeer) {
+      img = await this.peers.fetchPeerImage(targetPeer, {
+        path: rawPath,
+        conversationId: convId,
+      });
+    } else {
+      const wsList = [
+        this.driver?.defaultWorkspace,
+        ...(this.driver?.listWorkspaces
+          ? this.driver.listWorkspaces(this.brain.listSessions(40)).map((w) => w.path)
+          : []),
+      ].filter(Boolean);
+      img = this.brain.readImageFile({
+        path: rawPath,
+        conversationId: convId,
+        allowedWorkspaces: wsList,
+      });
+    }
+
+    if (!img.ok) {
+      return sendJson(res, img.status || 404, {
+        ok: false,
+        error: img.error || 'Image unavailable',
+      });
+    }
+    res.writeHead(200, {
+      'Content-Type': img.mimeType,
+      'Content-Length': String(img.buffer.length),
+      'Cache-Control': 'private, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(img.buffer);
+  }
+
   async _routeMobileRest(req, res, url, pathname) {
     const token = extractBearerToken(req, url);
     const device = this.auth.verifyDeviceToken(token);
     if (!device) return sendJson(res, 401, { ok: false, error: 'Unauthorized device token' });
 
     if (req.method === 'GET' && pathname === '/api/mobile/snapshot') {
-      return sendJson(res, 200, { ok: true, ...this.getSnapshotPayload() });
+      const includeFederated = device.platform !== 'bridge-peer';
+      return sendJson(res, 200, { ok: true, ...this.getSnapshotPayload({ includeFederated }) });
+    }
+    if (req.method === 'GET' && pathname === '/api/mobile/image') {
+      return this._serveImageRequest(res, url);
     }
     if (req.method === 'POST' && pathname === '/api/mobile/upload') {
       const body = await readJsonBody(req, 28 * 1024 * 1024);
+      const targetPeer =
+        (body.peerId && this.peers.hasPeer(body.peerId) ? String(body.peerId) : '') ||
+        (parseFederatedId(body.conversationId)?.peerId &&
+        this.peers.hasPeer(parseFederatedId(body.conversationId).peerId)
+          ? parseFederatedId(body.conversationId).peerId
+          : '');
+      if (targetPeer) {
+        const reply = await this.peers.proxyRpc(targetPeer, 'workspace.upload_file', {
+          fileName: body.fileName,
+          base64Data: body.base64Data,
+          workspace: body.workspace,
+        });
+        return sendJson(res, reply.type === 'error' ? 502 : 200, reply.payload || { ok: false });
+      }
       const uploaded = this.driver.saveUploadedFile({
         fileName: body.fileName,
         base64Data: body.base64Data,
@@ -625,6 +911,70 @@ export class BridgeServer extends EventEmitter {
 
     if (req.method === 'GET' && pathname === '/internal/status') {
       return sendJson(res, 200, this.getControlStatus());
+    }
+
+    if (req.method === 'GET' && pathname === '/internal/image') {
+      return this._serveImageRequest(res, url);
+    }
+
+    if (req.method === 'GET' && pathname === '/internal/peers') {
+      return sendJson(res, 200, { ok: true, peers: this.peers.listPeers() });
+    }
+
+    if (req.method === 'POST' && pathname === '/internal/peers/discover') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const discovered = await this.peers.discoverLan(body || {});
+      return sendJson(res, 200, { ok: true, discovered, peers: this.peers.listPeers() });
+    }
+
+    if (req.method === 'POST' && pathname === '/internal/peers/pair') {
+      const body = await readJsonBody(req);
+      const result = await this.peers.pairPeer(body || {});
+      return sendJson(res, result.ok ? 200 : 400, {
+        ...result,
+        peers: this.peers.listPeers(),
+        status: this.getControlStatus(),
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/internal/peers/remove') {
+      const body = await readJsonBody(req);
+      const ok = this.peers.removePeer(body.peerId);
+      return sendJson(res, 200, {
+        ok,
+        peers: this.peers.listPeers(),
+        status: this.getControlStatus(),
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/internal/rpc') {
+      const body = await readJsonBody(req, 12 * 1024 * 1024);
+      const rpcType = String(body?.type || '').trim();
+      if (!rpcType) {
+        return sendJson(res, 400, { ok: false, error: 'RPC type is required' });
+      }
+      const reqId = String(body.reqId || `ipc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      let replyEnv = null;
+      await dispatchClientRpc(
+        createEnvelope(rpcType, body.payload || {}, reqId),
+        {
+          deviceId: 'local-ipc',
+          deviceName: String(body.deviceName || 'Antigravity Local'),
+          isFederationPeer: false,
+          reply: (respEnv) => {
+            replyEnv = respEnv;
+          },
+        },
+        this._rpcServices(),
+      );
+      if (!replyEnv) {
+        return sendJson(res, 200, { ok: true, type: `${rpcType}.ok`, payload: {} });
+      }
+      return sendJson(res, replyEnv.type === 'error' ? 400 : 200, {
+        ok: replyEnv.type !== 'error',
+        type: replyEnv.type,
+        payload: replyEnv.payload || {},
+      });
     }
 
     if (req.method === 'POST' && pathname === '/internal/shutdown') {
@@ -690,7 +1040,42 @@ export class BridgeServer extends EventEmitter {
           reason: body.reason,
           byDevice: 'Desktop IDE',
         });
-        return sendJson(res, 200, result);
+        if (body.all === true) {
+          for (const p of this.peers.listPeers()) {
+            if (p.status === 'connected' && p.pendingApprovalsCount > 0) {
+              await this.peers
+                .proxyRpc(p.peerId, 'approval.decide_batch', {
+                  decision: body.decision,
+                  reason: body.reason,
+                })
+                .catch(() => {});
+            }
+          }
+        } else if (Array.isArray(body.ids)) {
+          const byPeer = new Map();
+          for (const rawId of body.ids) {
+            const parsed = parseFederatedId(rawId);
+            if (parsed && this.peers.hasPeer(parsed.peerId)) {
+              if (!byPeer.has(parsed.peerId)) byPeer.set(parsed.peerId, []);
+              byPeer.get(parsed.peerId).push(rawId);
+            }
+          }
+          for (const [peerId, ids] of byPeer.entries()) {
+            await this.peers
+              .proxyRpc(peerId, 'approval.decide_batch', {
+                ids,
+                decision: body.decision,
+                reason: body.reason,
+              })
+              .catch(() => {});
+          }
+        }
+        return sendJson(res, 200, { ...result, status: this.getControlStatus() });
+      }
+      const parsedId = parseFederatedId(body.id);
+      if (parsedId && this.peers.hasPeer(parsedId.peerId)) {
+        const reply = await this.peers.proxyRpc(parsedId.peerId, 'approval.decide', body);
+        return sendJson(res, 200, { ...(reply.payload || {}), status: this.getControlStatus() });
       }
       const result = this.approvals.decide({
         id: body.id,
@@ -764,8 +1149,20 @@ export class BridgeServer extends EventEmitter {
         this.driver.registerHookContext(hookPayload);
       }
       if (!isWorkspaceHeartbeat) {
-        const scanTimer = setTimeout(() => this.brain.scanNow(true), 250);
-        scanTimer.unref?.();
+        const hookConvId =
+          typeof hookPayload?.conversationId === 'string' ? hookPayload.conversationId.trim() : '';
+        if (hookConvId && hookConvId !== 'global' && CONV_ID_RE.test(hookConvId)) {
+          this.brain.scheduleScan(250, {
+            emitEvents: true,
+            full: false,
+            onlyConvId: hookConvId,
+          });
+        } else {
+          this.brain.scheduleScan(250, {
+            emitEvents: true,
+            full: hookPayload?.hookEventName === 'SessionStart',
+          });
+        }
       }
       return sendJson(res, 200, isStop ? { decision: 'allow' } : {});
     }
@@ -790,8 +1187,12 @@ export class BridgeServer extends EventEmitter {
         return;
       }
 
+      const isFederationPeer =
+        device.platform === 'bridge-peer' || url.searchParams.get('federation') === 'peer';
+
       const peer = upgradeToWebSocket(req, socket, head, {
         device,
+        isFederationPeer,
         remoteAddress: req.socket.remoteAddress || '',
       });
       if (!peer) return;
@@ -802,7 +1203,7 @@ export class BridgeServer extends EventEmitter {
 
       peer.sendJson(
         createEnvelope('server.hello', {
-          ...this.getSnapshotPayload(),
+          ...this.getSnapshotPayload({ includeFederated: !isFederationPeer }),
           currentDeviceId: device.id,
           pairedDevices: this.getConnectedDevicesSummary(),
         }),
@@ -818,6 +1219,7 @@ export class BridgeServer extends EventEmitter {
           {
             deviceId: device.id,
             deviceName: device.name,
+            isFederationPeer,
             reply: (respEnv) => peer.sendJson(respEnv),
           },
           this._rpcServices(),

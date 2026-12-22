@@ -4,9 +4,22 @@
  */
 import { APPROVAL_MODES, createEnvelope } from '@agy-remote/protocol';
 import { isUserWorkspacePath } from './host-registry.mjs';
+import { parseFederatedId } from './peer-federation.mjs';
 
 const IDEMPOTENT_CHAT_TTL_MS = 120_000;
 const IDEMPOTENT_CHAT_MAX_ENTRIES = 200;
+const CONV_ID_RE = /^[a-z0-9-]{8,64}$/i;
+
+function scheduleBrainScan(brain, delayMs, opts = { emitEvents: true, full: false }) {
+  if (typeof brain?.scheduleScan === 'function') {
+    brain.scheduleScan(delayMs, opts);
+    return;
+  }
+  if (typeof brain?.scanNow === 'function') {
+    const t = setTimeout(() => brain.scanNow(opts?.emitEvents ?? true), delayMs);
+    t.unref?.();
+  }
+}
 /** @type {WeakMap<object, Map<string, { promise: Promise<any>, createdAt: number }>>} */
 const _idempotentChatByDriver = new WeakMap();
 
@@ -60,18 +73,128 @@ function runIdempotentChat(driver, reqId, fn) {
 export async function dispatchClientRpc(env, ctx, services) {
   const p = env?.payload || {};
   const reqId = env?.reqId;
-  const { brain, driver, approvals, changes, auth, broadcast, onStatusChanged } = services;
+  const { brain, driver, approvals, changes, auth, peers, broadcast, onStatusChanged } = services;
 
   try {
+    // Transparent LAN peer federation routing (never proxy requests originating from another bridge peer)
+    const PEER_MGMT_TYPES = new Set([
+      'client.ping',
+      'peers.list',
+      'peers.discover',
+      'peers.pair',
+      'peers.remove',
+      'devices.list',
+      'devices.revoke',
+    ]);
+    if (peers && !ctx?.isFederationPeer && !PEER_MGMT_TYPES.has(env?.type)) {
+      if (env?.type === 'approval.decide_batch' && Array.isArray(p.ids) && p.ids.length > 0) {
+        const localIds = [];
+        const byPeer = new Map();
+        for (const rawId of p.ids) {
+          const parsed = parseFederatedId(rawId);
+          if (parsed && peers.hasPeer(parsed.peerId)) {
+            if (!byPeer.has(parsed.peerId)) byPeer.set(parsed.peerId, []);
+            byPeer.get(parsed.peerId).push(rawId);
+          } else {
+            localIds.push(rawId);
+          }
+        }
+        if (byPeer.size > 0) {
+          const results = [];
+          if (localIds.length > 0 && approvals) {
+            results.push(
+              approvals.decideBatch({
+                ids: localIds,
+                decision: p.decision,
+                reason: p.reason,
+                byDevice: ctx.deviceName,
+              }),
+            );
+          }
+          for (const [targetPeerId, peerIds] of byPeer.entries()) {
+            const replyEnv = await peers.proxyRpc(targetPeerId, 'approval.decide_batch', {
+              ...p,
+              ids: peerIds,
+            });
+            results.push(replyEnv.payload || {});
+          }
+          const decidedCount = results.reduce((sum, r) => sum + (Number(r?.decidedCount) || 0), 0);
+          ctx.reply(
+            createEnvelope(
+              'approval.decide_batch.result',
+              { ok: true, decidedCount, federated: true },
+              reqId,
+            ),
+          );
+          return;
+        }
+      }
+
+      const explicitPeer = String(p.peerId || p.hostId || '').trim();
+      const convPeer = parseFederatedId(p.conversationId)?.peerId || '';
+      const itemPeer = parseFederatedId(p.id)?.peerId || '';
+      const targetPeerId =
+        (explicitPeer && peers.hasPeer(explicitPeer) ? explicitPeer : '') ||
+        (convPeer && peers.hasPeer(convPeer) ? convPeer : '') ||
+        (itemPeer && peers.hasPeer(itemPeer) ? itemPeer : '');
+
+      if (targetPeerId) {
+        const replyEnv = await peers.proxyRpc(targetPeerId, env.type, p);
+        ctx.reply({ ...replyEnv, reqId });
+        return;
+      }
+    }
+
     switch (env?.type) {
       case 'client.ping': {
         ctx.reply(createEnvelope('server.pong', { serverTs: Date.now() }, reqId));
         break;
       }
-      case 'sessions.list': {
+      case 'peers.list': {
         ctx.reply(
-          createEnvelope('sessions.list.result', { sessions: brain.listSessions(50) }, reqId),
+          createEnvelope('peers.list.result', { peers: peers ? peers.listPeers() : [] }, reqId),
         );
+        break;
+      }
+      case 'peers.discover': {
+        const discovered = peers ? await peers.discoverLan(p) : [];
+        ctx.reply(
+          createEnvelope(
+            'peers.discover.result',
+            { ok: true, discovered, peers: peers ? peers.listPeers() : [] },
+            reqId,
+          ),
+        );
+        break;
+      }
+      case 'peers.pair': {
+        if (!peers) throw new Error('LAN peer federation unavailable');
+        const res = await peers.pairPeer(p);
+        ctx.reply(
+          createEnvelope('peers.pair.result', { ...res, peers: peers.listPeers() }, reqId),
+        );
+        if (res.ok) onStatusChanged?.();
+        break;
+      }
+      case 'peers.remove': {
+        if (!peers) throw new Error('LAN peer federation unavailable');
+        const ok = peers.removePeer(p.peerId);
+        ctx.reply(
+          createEnvelope(
+            'peers.remove.result',
+            { ok, peerId: p.peerId, peers: peers.listPeers() },
+            reqId,
+          ),
+        );
+        if (ok) onStatusChanged?.();
+        break;
+      }
+      case 'sessions.list': {
+        const includeFederated = !ctx?.isFederationPeer;
+        const sessions = services.getMergedSessions
+          ? services.getMergedSessions(50, includeFederated)
+          : brain.listSessions(50);
+        ctx.reply(createEnvelope('sessions.list.result', { sessions }, reqId));
         break;
       }
       case 'session.detail': {
@@ -110,12 +233,12 @@ export async function dispatchClientRpc(env, ctx, services) {
         ctx.reply(
           createEnvelope('chat.send.result', { conversationId: p.conversationId, ...res }, reqId),
         );
-        if (brain?.scanNow) {
-          const fastScan = setTimeout(() => brain.scanNow(true), 350);
-          const followScan = setTimeout(() => brain.scanNow(true), 1400);
-          fastScan.unref?.();
-          followScan.unref?.();
-        }
+        const scanOpts =
+          typeof p.conversationId === 'string' && CONV_ID_RE.test(p.conversationId)
+            ? { emitEvents: true, full: false, onlyConvId: p.conversationId }
+            : { emitEvents: true, full: false };
+        scheduleBrainScan(brain, 350, scanOpts);
+        scheduleBrainScan(brain, 1400, scanOpts);
         break;
       }
       case 'chat.new': {
@@ -148,8 +271,7 @@ export async function dispatchClientRpc(env, ctx, services) {
             }),
           );
         }
-        const scanTimer = setTimeout(() => brain.scanNow(true), 1200);
-        scanTimer.unref?.();
+        scheduleBrainScan(brain, 1200, { emitEvents: true, full: true });
         break;
       }
       case 'chat.stop': {
@@ -357,6 +479,149 @@ export async function dispatchClientRpc(env, ctx, services) {
           createEnvelope('devices.revoke.result', { ok, deviceId: targetId, devices }, reqId),
         );
         broadcast(createEnvelope('devices.updated', { devices }));
+        break;
+      }
+      case 'workspace.search_files': {
+        const res = driver.searchWorkspaceFiles(p.query || '', p.workspace || '', p.limit || 25);
+        ctx.reply(createEnvelope('workspace.search_files.result', res, reqId));
+        break;
+      }
+      case 'session.set_approval_mode': {
+        const convId = String(p.conversationId || '').trim();
+        const mode = String(p.mode || '').trim();
+        if (mode && mode !== 'default' && !APPROVAL_MODES.includes(mode)) {
+          ctx.reply(
+            createEnvelope('error', { message: `Invalid approval mode: ${mode}` }, reqId),
+          );
+          break;
+        }
+        const res = approvals?.setSessionApprovalMode
+          ? approvals.setSessionApprovalMode(convId, mode)
+          : { ok: false, error: 'Approval gate unavailable' };
+        const sessionApprovalModes = approvals?.listSessionApprovalModes?.() || {};
+        ctx.reply(
+          createEnvelope(
+            'session.set_approval_mode.result',
+            { ...res, sessionApprovalModes },
+            reqId,
+          ),
+        );
+        broadcast(createEnvelope('session.approval_mode.updated', { sessionApprovalModes }));
+        break;
+      }
+      case 'session.subagents': {
+        const subagents = brain?.listSubagents ? brain.listSubagents(p.conversationId || '') : [];
+        ctx.reply(
+          createEnvelope(
+            'session.subagents.result',
+            { conversationId: p.conversationId || '', subagents },
+            reqId,
+          ),
+        );
+        break;
+      }
+      case 'queue.list': {
+        const items = driver.listQueuedMessages(p.conversationId || '');
+        ctx.reply(createEnvelope('queue.list.result', { items }, reqId));
+        break;
+      }
+      case 'queue.update': {
+        const updated = driver.updateQueuedMessage(p.id, p.prompt);
+        const items = driver.listQueuedMessages();
+        ctx.reply(
+          createEnvelope(
+            'queue.update.result',
+            { ok: Boolean(updated), item: updated, items },
+            reqId,
+          ),
+        );
+        broadcast(createEnvelope('queue.updated', { items }));
+        break;
+      }
+      case 'queue.cancel': {
+        const res = driver.cancelQueuedMessage(p.id);
+        const items = driver.listQueuedMessages();
+        ctx.reply(createEnvelope('queue.cancel.result', { ...res, items }, reqId));
+        broadcast(createEnvelope('queue.updated', { items }));
+        break;
+      }
+      case 'schedules.list':
+      case 'schedules.create':
+      case 'schedules.toggle':
+      case 'schedules.delete':
+      case 'schedules.run': {
+        if (!services.schedules) {
+          if (env.type === 'schedules.list') {
+            ctx.reply(createEnvelope('schedules.list.result', { schedules: [] }, reqId));
+            break;
+          }
+          throw new Error('Schedules service unavailable');
+        }
+        let extra = {};
+        if (env.type === 'schedules.create') {
+          const task = services.schedules.create({
+            name: p.name,
+            prompt: p.prompt,
+            workspace: p.workspace || driver.defaultWorkspace,
+            intervalMinutes: p.intervalMinutes,
+            cronExpr: p.cronExpr,
+            model: p.model || auth?.getSettings?.().defaultModel || '',
+            turbo: p.turbo !== false,
+          });
+          extra = { ok: true, task };
+        } else if (env.type === 'schedules.toggle') {
+          const task = services.schedules.toggle(p.id, p.enabled);
+          extra = { ok: Boolean(task), task };
+        } else if (env.type === 'schedules.delete') {
+          extra = { ok: services.schedules.remove(p.id) };
+        } else if (env.type === 'schedules.run') {
+          extra = await services.schedules.runNow(p.id);
+        }
+        ctx.reply(
+          createEnvelope(
+            `${env.type}.result`,
+            { ...extra, schedules: services.schedules.list() },
+            reqId,
+          ),
+        );
+        break;
+      }
+      case 'session.image': {
+        const wsList = [
+          driver?.defaultWorkspace,
+          ...(driver?.listWorkspaces
+            ? driver.listWorkspaces(brain.listSessions(40)).map((w) => w.path)
+            : []),
+        ].filter(Boolean);
+        const res = brain.readImageChunk({
+          path: p.path,
+          conversationId: p.conversationId,
+          chunkIndex: p.chunkIndex,
+          chunkSize: p.chunkSize,
+          allowedWorkspaces: wsList,
+        });
+        ctx.reply(createEnvelope('session.image.result', res, reqId));
+        break;
+      }
+      case 'host.telemetry': {
+        const telemetry = services.getHostTelemetry
+          ? await services.getHostTelemetry()
+          : { ok: false };
+        ctx.reply(createEnvelope('host.telemetry.result', telemetry, reqId));
+        break;
+      }
+      case 'host.wol': {
+        const res = services.sendWakeOnLan
+          ? await services.sendWakeOnLan(p.mac, p.broadcastIp, p.port)
+          : { ok: false };
+        ctx.reply(createEnvelope('host.wol.result', res, reqId));
+        break;
+      }
+      case 'env.list': {
+        const envInfo = services.inspectEnvironment
+          ? services.inspectEnvironment(p.workspace || driver.defaultWorkspace)
+          : { ok: true, mcpServers: [], plugins: [], skills: [], rules: [] };
+        ctx.reply(createEnvelope('env.list.result', envInfo, reqId));
         break;
       }
       default: {

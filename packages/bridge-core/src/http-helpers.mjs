@@ -32,27 +32,35 @@ export function extractBearerToken(req, url) {
 
 export function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolvePromise, rejectPromise) => {
-    let raw = '';
+    const chunks = [];
+    let totalBytes = 0;
     let settled = false;
 
     const fail = (err) => {
       if (settled) return;
       settled = true;
+      chunks.length = 0;
       rejectPromise(err);
     };
 
     req.on('data', (chunk) => {
       if (settled) return;
-      raw += chunk.toString('utf-8');
-      if (Buffer.byteLength(raw, 'utf-8') > maxBytes) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf-8');
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        chunks.length = 0;
         fail(new Error('Payload too large'));
         req.destroy?.();
+        return;
       }
+      chunks.push(buf);
     });
 
     req.on('end', () => {
       if (settled) return;
       settled = true;
+      const raw = totalBytes > 0 ? Buffer.concat(chunks, totalBytes).toString('utf-8') : '';
+      chunks.length = 0;
       if (!raw.trim()) {
         resolvePromise({});
         return;

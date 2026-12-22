@@ -77,6 +77,7 @@ class SavedMachine {
   final String deviceToken;
   final String edgeDeviceToken;
   final int lastConnectedAtMs;
+  final String macAddress;
 
   const SavedMachine({
     required this.machineId,
@@ -87,6 +88,7 @@ class SavedMachine {
     required this.deviceToken,
     this.edgeDeviceToken = '',
     required this.lastConnectedAtMs,
+    this.macAddress = '',
   });
 
   SavedMachine copyWith({
@@ -97,6 +99,7 @@ class SavedMachine {
     String? deviceToken,
     String? edgeDeviceToken,
     int? lastConnectedAtMs,
+    String? macAddress,
   }) {
     return SavedMachine(
       machineId: machineId,
@@ -107,6 +110,7 @@ class SavedMachine {
       deviceToken: deviceToken ?? this.deviceToken,
       edgeDeviceToken: edgeDeviceToken ?? this.edgeDeviceToken,
       lastConnectedAtMs: lastConnectedAtMs ?? this.lastConnectedAtMs,
+      macAddress: macAddress ?? this.macAddress,
     );
   }
 
@@ -119,6 +123,7 @@ class SavedMachine {
     'deviceToken': deviceToken,
     'edgeDeviceToken': edgeDeviceToken,
     'lastConnectedAtMs': lastConnectedAtMs,
+    if (macAddress.isNotEmpty) 'macAddress': macAddress,
   };
 
   factory SavedMachine.fromJson(Map<String, dynamic> json) => SavedMachine(
@@ -130,6 +135,7 @@ class SavedMachine {
     deviceToken: (json['deviceToken'] ?? '').toString(),
     edgeDeviceToken: (json['edgeDeviceToken'] ?? '').toString(),
     lastConnectedAtMs: (json['lastConnectedAtMs'] as num?)?.toInt() ?? 0,
+    macAddress: (json['macAddress'] ?? '').toString(),
   );
 }
 
@@ -166,6 +172,70 @@ class PairedMobileDevice {
   );
 }
 
+class SessionTokenUsage {
+  final int input;
+  final int output;
+  final int cacheRead;
+  final int contextTokens;
+  final int contextLimit;
+
+  const SessionTokenUsage({
+    this.input = 0,
+    this.output = 0,
+    this.cacheRead = 0,
+    this.contextTokens = 0,
+    this.contextLimit = 1000000,
+  });
+
+  double get contextFillRatio =>
+      contextLimit > 0 ? (contextTokens / contextLimit).clamp(0.0, 1.0) : 0.0;
+
+  Map<String, dynamic> toJson() => {
+    'input': input,
+    'output': output,
+    'cacheRead': cacheRead,
+    'contextTokens': contextTokens,
+    'contextLimit': contextLimit,
+  };
+
+  factory SessionTokenUsage.fromJson(Map<String, dynamic> json) => SessionTokenUsage(
+    input: (json['input'] as num?)?.toInt() ?? 0,
+    output: (json['output'] as num?)?.toInt() ?? 0,
+    cacheRead: (json['cacheRead'] as num?)?.toInt() ?? 0,
+    contextTokens: (json['contextTokens'] as num?)?.toInt() ?? 0,
+    contextLimit: (json['contextLimit'] as num?)?.toInt() ?? 1000000,
+  );
+}
+
+class LanPeerInfo {
+  final String peerId;
+  final String machineName;
+  final String lanUrl;
+  final String status;
+  final int? latencyMs;
+  final int sessionCount;
+
+  const LanPeerInfo({
+    required this.peerId,
+    required this.machineName,
+    required this.lanUrl,
+    this.status = 'disconnected',
+    this.latencyMs,
+    this.sessionCount = 0,
+  });
+
+  bool get isConnected => status == 'connected';
+
+  factory LanPeerInfo.fromJson(Map<String, dynamic> json) => LanPeerInfo(
+    peerId: (json['peerId'] ?? '').toString(),
+    machineName: (json['machineName'] ?? json['peerId'] ?? 'LAN PC').toString(),
+    lanUrl: (json['lanUrl'] ?? '').toString(),
+    status: (json['status'] ?? 'disconnected').toString(),
+    latencyMs: (json['latencyMs'] as num?)?.toInt(),
+    sessionCount: (json['sessionCount'] as num?)?.toInt() ?? 0,
+  );
+}
+
 class SessionSummary {
   final String id;
   final String title;
@@ -179,6 +249,11 @@ class SessionSummary {
   final bool isSubagent;
   final bool hasPendingQuestion;
   final String model;
+  final int subagentCount;
+  final SessionTokenUsage? tokens;
+  final String hostId;
+  final String hostName;
+  final bool isRemotePeer;
 
   const SessionSummary({
     required this.id,
@@ -193,6 +268,11 @@ class SessionSummary {
     this.isSubagent = false,
     this.hasPendingQuestion = false,
     this.model = '',
+    this.subagentCount = 0,
+    this.tokens,
+    this.hostId = '',
+    this.hostName = '',
+    this.isRemotePeer = false,
   });
 
   SessionSummary copyWith({
@@ -201,6 +281,8 @@ class SessionSummary {
     bool? isSubagent,
     bool? hasPendingQuestion,
     String? model,
+    int? subagentCount,
+    SessionTokenUsage? tokens,
   }) =>
       SessionSummary(
         id: id,
@@ -215,6 +297,11 @@ class SessionSummary {
         isSubagent: isSubagent ?? this.isSubagent,
         hasPendingQuestion: hasPendingQuestion ?? this.hasPendingQuestion,
         model: model ?? this.model,
+        subagentCount: subagentCount ?? this.subagentCount,
+        tokens: tokens ?? this.tokens,
+        hostId: hostId,
+        hostName: hostName,
+        isRemotePeer: isRemotePeer,
       );
 
   Map<String, dynamic> toJson() => {
@@ -230,6 +317,11 @@ class SessionSummary {
     'isSubagent': isSubagent,
     'hasPendingQuestion': hasPendingQuestion,
     'model': model,
+    'subagentCount': subagentCount,
+    if (tokens != null) 'tokens': tokens!.toJson(),
+    if (hostId.isNotEmpty) 'hostId': hostId,
+    if (hostName.isNotEmpty) 'hostName': hostName,
+    if (isRemotePeer) 'isRemotePeer': true,
   };
 
   factory SessionSummary.fromJson(Map<String, dynamic> json) {
@@ -252,6 +344,13 @@ class SessionSummary {
       isSubagent: json['isSubagent'] == true,
       hasPendingQuestion: json['hasPendingQuestion'] == true,
       model: (json['model'] ?? '').toString(),
+      subagentCount: (json['subagentCount'] as num?)?.toInt() ?? 0,
+      tokens: json['tokens'] is Map
+          ? SessionTokenUsage.fromJson(Map<String, dynamic>.from(json['tokens'] as Map))
+          : null,
+      hostId: (json['hostId'] ?? '').toString(),
+      hostName: (json['hostName'] ?? '').toString(),
+      isRemotePeer: json['isRemotePeer'] == true,
     );
   }
 }
@@ -629,6 +728,43 @@ class ToolCallInfo {
   }
 }
 
+class StepMediaItem {
+  final String uri;
+  final String path;
+  final String fileName;
+  final String mimeType;
+
+  const StepMediaItem({
+    required this.uri,
+    required this.path,
+    required this.fileName,
+    required this.mimeType,
+  });
+
+  String get preferredRef => path.isNotEmpty ? path : uri;
+
+  Map<String, dynamic> toJson() => {
+    'uri': uri,
+    'path': path,
+    'fileName': fileName,
+    'mimeType': mimeType,
+  };
+
+  factory StepMediaItem.fromJson(Map<String, dynamic> json) {
+    final uri = (json['uri'] ?? '').toString().trim();
+    final path = (json['path'] ?? '').toString().trim();
+    final rawName = (json['fileName'] ?? '').toString().trim();
+    final rawTarget = path.isNotEmpty ? path : uri;
+    final fallbackName = rawTarget.split('/').where((s) => s.isNotEmpty).lastOrNull ?? 'image';
+    return StepMediaItem(
+      uri: uri,
+      path: path,
+      fileName: rawName.isNotEmpty ? rawName : fallbackName,
+      mimeType: (json['mimeType'] ?? json['mime_type'] ?? 'image/png').toString(),
+    );
+  }
+}
+
 class AgentStep {
   static const int optimisticStepIndex = 999999;
 
@@ -640,6 +776,7 @@ class AgentStep {
   final String thinking;
   final String content;
   final List<ToolCallInfo> toolCalls;
+  final List<StepMediaItem> media;
 
   const AgentStep({
     int? seq,
@@ -650,19 +787,21 @@ class AgentStep {
     required this.thinking,
     required this.content,
     required this.toolCalls,
+    this.media = const [],
   }) : seq = seq ?? stepIndex;
 
   bool get isOptimistic => stepIndex == optimisticStepIndex;
 
-  AgentStep copyWith({String? status}) => AgentStep(
+  AgentStep copyWith({String? status, String? content, List<StepMediaItem>? media}) => AgentStep(
     seq: seq,
     stepIndex: stepIndex,
     role: role,
     status: status ?? this.status,
     source: source,
     thinking: thinking,
-    content: content,
+    content: content ?? this.content,
     toolCalls: toolCalls,
+    media: media ?? this.media,
   );
 
   Map<String, dynamic> toJson() => {
@@ -674,6 +813,7 @@ class AgentStep {
     'thinking': thinking,
     'content': content,
     'toolCalls': toolCalls.map((t) => t.toJson()).toList(),
+    if (media.isNotEmpty) 'media': media.map((m) => m.toJson()).toList(),
   };
 
   factory AgentStep.fromJson(Map<String, dynamic> json) {
@@ -684,6 +824,13 @@ class AgentStep {
               .map((e) => ToolCallInfo.fromJson(Map<String, dynamic>.from(e)))
               .toList()
         : <ToolCallInfo>[];
+    final rawMedia = json['media'];
+    final media = rawMedia is List
+        ? rawMedia
+              .whereType<Map>()
+              .map((e) => StepMediaItem.fromJson(Map<String, dynamic>.from(e)))
+              .toList()
+        : <StepMediaItem>[];
     final stepIdx = (json['stepIndex'] as num?)?.toInt() ?? 0;
     final seqVal = (json['seq'] as num?)?.toInt() ?? stepIdx;
     return AgentStep(
@@ -695,22 +842,54 @@ class AgentStep {
       thinking: (json['thinking'] ?? '').toString(),
       content: (json['content'] ?? '').toString(),
       toolCalls: tools,
+      media: media,
     );
   }
 }
 
 class ArtifactInfo {
   final String fileName;
+  final String kind;
+  final String mimeType;
   final int sizeBytes;
 
-  const ArtifactInfo({required this.fileName, required this.sizeBytes});
+  const ArtifactInfo({
+    required this.fileName,
+    this.kind = 'markdown',
+    this.mimeType = 'text/markdown',
+    required this.sizeBytes,
+  });
 
-  Map<String, dynamic> toJson() => {'fileName': fileName, 'sizeBytes': sizeBytes};
+  bool get isImage => kind == 'image' || mimeType.toLowerCase().startsWith('image/');
 
-  factory ArtifactInfo.fromJson(Map<String, dynamic> json) => ArtifactInfo(
-    fileName: (json['fileName'] ?? '').toString(),
-    sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
-  );
+  Map<String, dynamic> toJson() => {
+    'fileName': fileName,
+    'kind': kind,
+    'mimeType': mimeType,
+    'sizeBytes': sizeBytes,
+  };
+
+  factory ArtifactInfo.fromJson(Map<String, dynamic> json) {
+    final name = (json['fileName'] ?? '').toString();
+    final rawKind = (json['kind'] ?? '').toString().trim();
+    final rawMime = (json['mimeType'] ?? '').toString().trim();
+    final isImgByExt = RegExp(
+      r'\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)$',
+      caseSensitive: false,
+    ).hasMatch(name);
+    final resolvedKind = rawKind.isNotEmpty
+        ? rawKind
+        : (isImgByExt ? 'image' : 'markdown');
+    final resolvedMime = rawMime.isNotEmpty
+        ? rawMime
+        : (resolvedKind == 'image' ? 'image/png' : 'text/markdown');
+    return ArtifactInfo(
+      fileName: name,
+      kind: resolvedKind,
+      mimeType: resolvedMime,
+      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+    );
+  }
 }
 
 class ApprovalRequest {
@@ -833,4 +1012,289 @@ class PendingFileChange {
     conversationId: (json['conversationId'] ?? '').toString(),
     updatedAtMs: (json['updatedAt'] as num?)?.toInt() ?? 0,
   );
+}
+
+class WorkspaceFileEntry {
+  final String path;
+  final String name;
+  final bool isDir;
+
+  const WorkspaceFileEntry({
+    required this.path,
+    required this.name,
+    this.isDir = false,
+  });
+
+  factory WorkspaceFileEntry.fromJson(Map<String, dynamic> json) => WorkspaceFileEntry(
+    path: (json['path'] ?? '').toString(),
+    name: (json['name'] ?? '').toString(),
+    isDir: json['isDir'] == true,
+  );
+}
+
+class QueuedOutboundItem {
+  final String id;
+  final String conversationId;
+  final String prompt;
+  final String workspaceHint;
+  final String model;
+  final int createdAtMs;
+
+  const QueuedOutboundItem({
+    required this.id,
+    required this.conversationId,
+    required this.prompt,
+    this.workspaceHint = '',
+    this.model = '',
+    this.createdAtMs = 0,
+  });
+
+  factory QueuedOutboundItem.fromJson(Map<String, dynamic> json) => QueuedOutboundItem(
+    id: (json['id'] ?? '').toString(),
+    conversationId: (json['conversationId'] ?? '').toString(),
+    prompt: (json['prompt'] ?? '').toString(),
+    workspaceHint: (json['workspaceHint'] ?? '').toString(),
+    model: (json['model'] ?? '').toString(),
+    createdAtMs: (json['createdAt'] as num?)?.toInt() ?? 0,
+  );
+}
+
+class ScheduledTaskItem {
+  final String id;
+  final String name;
+  final String prompt;
+  final String workspace;
+  final int intervalMinutes;
+  final String cronExpr;
+  final String model;
+  final bool turbo;
+  final bool enabled;
+  final int createdAtMs;
+  final int lastRunAtMs;
+  final int nextRunAtMs;
+  final String lastStatus;
+  final String lastConversationId;
+
+  const ScheduledTaskItem({
+    required this.id,
+    required this.name,
+    required this.prompt,
+    this.workspace = '',
+    this.intervalMinutes = 60,
+    this.cronExpr = '',
+    this.model = '',
+    this.turbo = true,
+    this.enabled = true,
+    this.createdAtMs = 0,
+    this.lastRunAtMs = 0,
+    this.nextRunAtMs = 0,
+    this.lastStatus = 'never',
+    this.lastConversationId = '',
+  });
+
+  factory ScheduledTaskItem.fromJson(Map<String, dynamic> json) => ScheduledTaskItem(
+    id: (json['id'] ?? '').toString(),
+    name: (json['name'] ?? 'Задача').toString(),
+    prompt: (json['prompt'] ?? '').toString(),
+    workspace: (json['workspace'] ?? '').toString(),
+    intervalMinutes: (json['intervalMinutes'] as num?)?.toInt() ?? 60,
+    cronExpr: (json['cronExpr'] ?? '').toString(),
+    model: (json['model'] ?? '').toString(),
+    turbo: json['turbo'] != false,
+    enabled: json['enabled'] != false,
+    createdAtMs: (json['createdAt'] as num?)?.toInt() ?? 0,
+    lastRunAtMs: (json['lastRunAt'] as num?)?.toInt() ?? 0,
+    nextRunAtMs: (json['nextRunAt'] as num?)?.toInt() ?? 0,
+    lastStatus: (json['lastStatus'] ?? 'never').toString(),
+    lastConversationId: (json['lastConversationId'] ?? '').toString(),
+  );
+}
+
+class HostTelemetryInfo {
+  final String hostname;
+  final String platform;
+  final String arch;
+  final int uptimeSec;
+  final int cpuCount;
+  final String cpuModel;
+  final int cpuPercent;
+  final int memPercent;
+  final int totalMemBytes;
+  final int usedMemBytes;
+  final List<String> macAddresses;
+  final int? batteryPercent;
+  final String batteryPowerSource;
+  final bool batteryCharging;
+
+  const HostTelemetryInfo({
+    required this.hostname,
+    this.platform = '',
+    this.arch = '',
+    this.uptimeSec = 0,
+    this.cpuCount = 0,
+    this.cpuModel = '',
+    this.cpuPercent = 0,
+    this.memPercent = 0,
+    this.totalMemBytes = 0,
+    this.usedMemBytes = 0,
+    this.macAddresses = const [],
+    this.batteryPercent,
+    this.batteryPowerSource = '',
+    this.batteryCharging = false,
+  });
+
+  factory HostTelemetryInfo.fromJson(Map<String, dynamic> json) {
+    final batt = json['battery'] is Map ? Map<String, dynamic>.from(json['battery'] as Map) : null;
+    final macs = json['macAddresses'] is List
+        ? (json['macAddresses'] as List).map((e) => e.toString()).where((s) => s.isNotEmpty).toList()
+        : <String>[];
+    return HostTelemetryInfo(
+      hostname: (json['hostname'] ?? 'Mac').toString(),
+      platform: (json['platform'] ?? '').toString(),
+      arch: (json['arch'] ?? '').toString(),
+      uptimeSec: (json['uptimeSec'] as num?)?.toInt() ?? 0,
+      cpuCount: (json['cpuCount'] as num?)?.toInt() ?? 0,
+      cpuModel: (json['cpuModel'] ?? '').toString(),
+      cpuPercent: (json['cpuPercent'] as num?)?.toInt() ?? 0,
+      memPercent: (json['memPercent'] as num?)?.toInt() ?? 0,
+      totalMemBytes: (json['totalMemBytes'] as num?)?.toInt() ?? 0,
+      usedMemBytes: (json['usedMemBytes'] as num?)?.toInt() ?? 0,
+      macAddresses: macs,
+      batteryPercent: (batt?['percent'] as num?)?.toInt(),
+      batteryPowerSource: (batt?['powerSource'] ?? '').toString(),
+      batteryCharging: batt?['charging'] == true,
+    );
+  }
+}
+
+class McpServerInfo {
+  final String name;
+  final String command;
+  final String transport;
+  final bool disabled;
+  final List<String> envKeys;
+
+  const McpServerInfo({
+    required this.name,
+    this.command = '',
+    this.transport = 'stdio',
+    this.disabled = false,
+    this.envKeys = const [],
+  });
+
+  factory McpServerInfo.fromJson(Map<String, dynamic> json) => McpServerInfo(
+    name: (json['name'] ?? '').toString(),
+    command: (json['command'] ?? '').toString(),
+    transport: (json['transport'] ?? 'stdio').toString(),
+    disabled: json['disabled'] == true,
+    envKeys: json['envKeys'] is List
+        ? (json['envKeys'] as List).map((e) => e.toString()).toList()
+        : const [],
+  );
+}
+
+class AgentPluginInfo {
+  final String id;
+  final String name;
+  final String version;
+  final String description;
+  final int skillsCount;
+
+  const AgentPluginInfo({
+    required this.id,
+    required this.name,
+    this.version = '',
+    this.description = '',
+    this.skillsCount = 0,
+  });
+
+  factory AgentPluginInfo.fromJson(Map<String, dynamic> json) => AgentPluginInfo(
+    id: (json['id'] ?? '').toString(),
+    name: (json['name'] ?? '').toString(),
+    version: (json['version'] ?? '').toString(),
+    description: (json['description'] ?? '').toString(),
+    skillsCount: (json['skillsCount'] as num?)?.toInt() ?? 0,
+  );
+}
+
+class AgentSkillInfo {
+  final String id;
+  final String name;
+  final String description;
+  final String source;
+
+  const AgentSkillInfo({
+    required this.id,
+    required this.name,
+    this.description = '',
+    this.source = 'user',
+  });
+
+  factory AgentSkillInfo.fromJson(Map<String, dynamic> json) => AgentSkillInfo(
+    id: (json['id'] ?? '').toString(),
+    name: (json['name'] ?? '').toString(),
+    description: (json['description'] ?? '').toString(),
+    source: (json['source'] ?? 'user').toString(),
+  );
+}
+
+class AgentRuleInfo {
+  final String name;
+  final int sizeBytes;
+
+  const AgentRuleInfo({required this.name, this.sizeBytes = 0});
+
+  factory AgentRuleInfo.fromJson(Map<String, dynamic> json) => AgentRuleInfo(
+    name: (json['name'] ?? '').toString(),
+    sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+  );
+}
+
+class AgentEnvironmentInfo {
+  final List<McpServerInfo> mcpServers;
+  final List<AgentPluginInfo> plugins;
+  final List<AgentSkillInfo> skills;
+  final List<AgentRuleInfo> rules;
+
+  const AgentEnvironmentInfo({
+    this.mcpServers = const [],
+    this.plugins = const [],
+    this.skills = const [],
+    this.rules = const [],
+  });
+
+  factory AgentEnvironmentInfo.fromJson(Map<String, dynamic> json) => AgentEnvironmentInfo(
+    mcpServers: (json['mcpServers'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => McpServerInfo.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+    plugins: (json['plugins'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => AgentPluginInfo.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+    skills: (json['skills'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => AgentSkillInfo.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+    rules: (json['rules'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => AgentRuleInfo.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+  );
+}
+
+class LiveStreamState {
+  final String thinking;
+  final String message;
+  final String lastTool;
+  final int updatedAtMs;
+
+  const LiveStreamState({
+    this.thinking = '',
+    this.message = '',
+    this.lastTool = '',
+    this.updatedAtMs = 0,
+  });
+
+  bool get isEmpty => thinking.isEmpty && message.isEmpty && lastTool.isEmpty;
 }

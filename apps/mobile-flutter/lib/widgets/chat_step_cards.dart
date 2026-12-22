@@ -1,6 +1,3 @@
-import 'dart:io' show Platform;
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -9,6 +6,7 @@ import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
 import 'interactive_question_card.dart';
 import 'markdown_view.dart';
+import 'remote_image_view.dart';
 
 class ChatTimelineEntry {
   final List<AgentStep> steps;
@@ -23,6 +21,7 @@ List<ChatTimelineEntry> buildChatTimelineEntries(List<AgentStep> visibleSteps) {
     final isPureTool =
         step.role != 'user' &&
         step.content.trim().isEmpty &&
+        step.media.isEmpty &&
         step.toolCalls.every((t) => t.artifactFileName == null && t.questionPrompt == null);
     if (isPureTool && out.isNotEmpty && out.last.isPureToolGroup) {
       out.last.steps.add(step);
@@ -106,9 +105,7 @@ class ChatEmptyHero extends StatelessWidget {
                       padding: const EdgeInsets.all(14),
                       child: CircularProgressIndicator(
                         strokeWidth: 2.2,
-                        value: (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST'))
-                            ? 0.65
-                            : null,
+                        value: isFlutterTestRuntime ? 0.65 : null,
                         color: TelemetryColors.accentBright,
                       ),
                     )
@@ -371,6 +368,14 @@ class _ChatStepCardState extends State<ChatStepCard> {
       final isQueued = isOptimistic && step.status == 'QUEUED';
       final isSent = isOptimistic && step.status == 'SENT';
       final isFailed = isOptimistic && step.status == 'FAILED';
+      final seenUserImgPaths = <String>{};
+      final userImages = <RemoteImageItem>[
+        for (final m in step.media)
+          if (m.preferredRef.isNotEmpty && seenUserImgPaths.add(m.preferredRef))
+            RemoteImageItem(path: m.preferredRef, caption: m.fileName),
+        for (final item in extractUploadedImageItems(step.content))
+          if (seenUserImgPaths.add(item.path)) item,
+      ];
       return Align(
         alignment: Alignment.centerRight,
         child: Container(
@@ -398,6 +403,19 @@ class _ChatStepCardState extends State<ChatStepCard> {
             crossAxisAlignment: CrossAxisAlignment.end,
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (userImages.isNotEmpty) ...[
+                for (var idx = 0; idx < userImages.length; idx++) ...[
+                  if (idx > 0) const SizedBox(height: 6),
+                  RemoteImageThumbnail(
+                    controller: widget.controller,
+                    path: userImages[idx].path,
+                    caption: userImages[idx].caption,
+                    gallery: userImages,
+                    maxHeight: 180,
+                  ),
+                ],
+                if (step.content.trim().isNotEmpty) const SizedBox(height: 8),
+              ],
               SelectableText(
                 step.content,
                 style: TextStyle(
@@ -494,9 +512,16 @@ class _ChatStepCardState extends State<ChatStepCard> {
     final regularTools = <ToolCallInfo>[];
     final artifactTools = <String, ToolCallInfo>{};
     final questionTools = <ToolCallInfo>[];
+    final assistantMedia = <RemoteImageItem>[];
+    final seenMediaPaths = <String>{};
     for (final s in steps) {
       if (s.thinking.trim().isNotEmpty) {
         thinkingBlocks.add(s.thinking.trim());
+      }
+      for (final m in s.media) {
+        final ref = m.preferredRef;
+        if (ref.isEmpty || !seenMediaPaths.add(ref)) continue;
+        assistantMedia.add(RemoteImageItem(path: ref, caption: m.fileName));
       }
       for (final tc in s.toolCalls) {
         if (tc.artifactFileName != null) {
@@ -681,6 +706,20 @@ class _ChatStepCardState extends State<ChatStepCard> {
               onTapLink: widget.onTapLink,
             ),
           ),
+        if (assistantMedia.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          for (var idx = 0; idx < assistantMedia.length; idx++) ...[
+            if (idx > 0) const SizedBox(height: 8),
+            RemoteImageThumbnail(
+              controller: widget.controller,
+              path: assistantMedia[idx].path,
+              caption: assistantMedia[idx].caption,
+              gallery: assistantMedia,
+              maxHeight: 240,
+            ),
+          ],
+          const SizedBox(height: 4),
+        ],
         if (finalContent.isNotEmpty) ...[
           Padding(
             padding: const EdgeInsets.only(top: 2),
@@ -688,6 +727,11 @@ class _ChatStepCardState extends State<ChatStepCard> {
               data: finalContent,
               fontSize: 14.5 * widget.fontScale,
               onTapLink: widget.onTapLink,
+              imageBuilder: (_, target, alt) => RemoteImageThumbnail(
+                controller: widget.controller,
+                path: normalizeMarkdownImageTarget(target),
+                caption: alt,
+              ),
             ),
           ),
           const SizedBox(height: 4),
@@ -933,7 +977,16 @@ class _InlineArtifactPlanCardState extends State<InlineArtifactPlanCard> {
                 ),
               )
             else if (_markdown != null)
-              MarkdownBodyView(data: _markdown!, fontSize: 13.5),
+              MarkdownBodyView(
+                data: _markdown!,
+                fontSize: 13.5,
+                onTapLink: widget.onTapLink,
+                imageBuilder: (_, target, alt) => RemoteImageThumbnail(
+                  controller: widget.controller,
+                  path: normalizeMarkdownImageTarget(target),
+                  caption: alt,
+                ),
+              ),
           ],
         ],
       ),

@@ -26,21 +26,51 @@ const bridgeOpts = {
 
 let bridgeHandle = await startOrAttachBridge(bridgeOpts);
 
+let shuttingDown = false;
+let heartbeatTimer = null;
+
+async function gracefulShutdown(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  const hardTimeout = new Promise((resolve) => {
+    const t = setTimeout(resolve, 3000);
+    t.unref?.();
+  });
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => bridgeHandle?.server?.stop?.()),
+      hardTimeout,
+    ]);
+  } catch {}
+  process.exit(exitCode);
+}
+
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => {
+    void gracefulShutdown(0);
+  });
+}
+
 // Keep this Antigravity window's LS registered across Bridge restarts and auto-revive if Bridge exited
 let heartbeatBusy = false;
-const heartbeatTimer = setInterval(async () => {
-  if (heartbeatBusy) return;
+heartbeatTimer = setInterval(async () => {
+  if (heartbeatBusy || shuttingDown) return;
   heartbeatBusy = true;
   try {
     if (initialBundleMtimeMs && existsSync(bundledFile)) {
       const currentMtime = statSync(bundledFile).mtimeMs;
       if (currentMtime !== initialBundleMtimeMs) {
-        await bridgeHandle?.server?.stop?.();
-        process.exit(75);
+        await gracefulShutdown(75);
+        return;
       }
     }
     await bridgeHandle.client.registerSelfHost();
   } catch {
+    if (shuttingDown) return;
     try {
       bridgeHandle = await startOrAttachBridge(bridgeOpts);
     } catch {}
@@ -65,6 +95,35 @@ async function dispatchAction(body = {}) {
       return client.saveChanges(body.paths);
     case 'revertChanges':
       return client.revertChanges({ paths: body.paths, all: Boolean(body.all) });
+    case 'discoverPeers':
+      return client.discoverPeers({ timeoutMs: body.timeoutMs || 1100 });
+    case 'pairPeer':
+      return client.pairPeer({
+        lanUrl: body.lanUrl || '',
+        pin: body.pin || '',
+        pairingInput: body.pairingInput || '',
+        deviceToken: body.deviceToken || '',
+      });
+    case 'removePeer':
+      return client.removePeer(body.peerId);
+    case 'rpc':
+      return client.callRpc(body.type, body.payload || {}, 'Antigravity Sidecar');
+    case 'fetchImage': {
+      const img = await client.fetchImage({
+        path: body.path || '',
+        conversationId: body.conversationId || '',
+        peerId: body.peerId || '',
+      });
+      if (!img.ok) {
+        return { ok: false, error: img.error || 'Image unavailable' };
+      }
+      return {
+        ok: true,
+        mimeType: img.mimeType,
+        sizeBytes: img.buffer.length,
+        base64Data: img.buffer.toString('base64'),
+      };
+    }
     default:
       return client.getControlStatus();
   }

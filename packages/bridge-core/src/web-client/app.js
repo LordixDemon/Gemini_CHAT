@@ -18,7 +18,30 @@
     lastInboundAt: 0,
     lastVibrateAt: 0,
     outboundQueue: [],
+    availableModels: [],
+    selectedModel: '',
+    newChatTurbo: true,
+    pendingQuestions: [],
+    questionSelections: {},
+    liveStream: null,
+    schedules: [],
+    envInfo: null,
+    hostTelemetry: null,
+    artifacts: [],
+    lanPeers: [],
+    newChatPeerId: '',
   };
+
+  const imageWaiters = new Map();
+  const artifactWaiters = new Map();
+  const imageUrlCache = new Map();
+  const imageInFlight = new Map();
+  const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$/i;
+  const USER_IMG_PATH_RE = /(?:^|:\s*|`|\()((?:file:\/\/)?(?:\/[^\s`)\]]+|\.antigravity-uploads\/[^\s`)\]]+)\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg))(?=`|\s|$|\))/gim;
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
 
   function loadSavedAuth() {
     try {
@@ -132,6 +155,7 @@
       document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
       if (target === 'workspace') sendRpc('workspace.status', {});
+      if (target === 'env') refreshEnvTab();
     });
   });
 
@@ -211,7 +235,7 @@
     $('connMeta').textContent = text;
   }
 
-  function sendRpc(type, payload = {}) {
+  function sendRpc(type, payload = {}, customReqId = '') {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       if (type === 'chat.send' || type === 'chat.new') {
         state.outboundQueue.push({ type, payload });
@@ -219,17 +243,19 @@
           connectWs();
         }
       }
-      return;
+      return '';
     }
+    const reqId = customReqId || `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     state.ws.send(
       JSON.stringify({
         v: 'arp.v1',
         type,
-        reqId: `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        reqId,
         ts: Date.now(),
         payload,
       }),
     );
+    return reqId;
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -250,9 +276,27 @@
       case 'host.snapshot': {
         if (p.machineName) $('hostTitle').textContent = p.machineName;
         if (p.approvalMode) updateModeLabel(p.approvalMode);
+        if (Array.isArray(p.availableModels)) {
+          state.availableModels = p.availableModels;
+          state.selectedModel = p.defaultModel || p.resolvedDefaultModel || state.selectedModel;
+          renderModelsSelect();
+        }
         if (Array.isArray(p.sessions)) {
           state.sessions = p.sessions;
           renderSessions();
+          updateChatHeaderControls();
+        }
+        if (Array.isArray(p.lanPeers)) {
+          state.lanPeers = p.lanPeers;
+          renderPeerHostSelect();
+        }
+        if (Array.isArray(p.pendingQuestions)) {
+          state.pendingQuestions = p.pendingQuestions;
+          renderQuestionSheet();
+        }
+        if (Array.isArray(p.schedules)) {
+          state.schedules = p.schedules;
+          renderSchedulesList();
         }
         if (Array.isArray(p.pendingApprovals)) {
           state.pendingApprovals = p.pendingApprovals;
@@ -276,19 +320,51 @@
       case 'sessions.updated': {
         state.sessions = p.sessions || [];
         renderSessions();
+        updateChatHeaderControls();
+        break;
+      }
+      case 'peers.updated':
+      case 'peers.list.result': {
+        if (Array.isArray(p.peers)) {
+          state.lanPeers = p.peers;
+          renderPeerHostSelect();
+        }
         break;
       }
       case 'session.detail.result': {
         if (p.detail) {
           state.activeConvId = p.detail.summary.id;
           state.steps = p.detail.steps || [];
+          state.artifacts = p.detail.artifacts || [];
+          state.liveStream = null;
+          if (p.detail.summary.model) state.selectedModel = p.detail.summary.model;
           $('chatHeader').textContent = `${p.detail.summary.title} (${p.detail.summary.status})`;
+          renderModelsSelect();
+          updateChatHeaderControls(p.detail.summary);
+          renderArtifactsBar();
           renderSteps(true);
+        }
+        break;
+      }
+      case 'session.image.result': {
+        const w = env.reqId ? imageWaiters.get(env.reqId) : null;
+        if (w) {
+          imageWaiters.delete(env.reqId);
+          w.resolve(p);
+        }
+        break;
+      }
+      case 'session.artifact.result': {
+        const w = env.reqId ? artifactWaiters.get(env.reqId) : null;
+        if (w) {
+          artifactWaiters.delete(env.reqId);
+          w.resolve(p.artifact || null);
         }
         break;
       }
       case 'session.steps_delta': {
         if (p.conversationId === state.activeConvId && Array.isArray(p.steps)) {
+          state.liveStream = null;
           const stepKey = (s) => Number.isFinite(s.seq) ? s.seq : s.stepIndex;
           const byKey = new Map(
             state.steps.filter((s) => s.stepIndex !== 999999).map((s) => [stepKey(s), s]),
@@ -296,7 +372,62 @@
           for (const st of p.steps) byKey.set(stepKey(st), st);
           state.steps = [...byKey.values()].sort((a, b) => stepKey(a) - stepKey(b));
           $('chatHeader').textContent = `${p.summary?.title || state.activeConvId} (${p.summary?.status || 'live'})`;
+          updateChatHeaderControls(p.summary);
           renderSteps(true);
+        }
+        break;
+      }
+      case 'session.stream_chunk': {
+        if (p.conversationId === state.activeConvId && p.text) {
+          if (!state.liveStream) state.liveStream = { thinking: '', message: '', tool: '' };
+          if (p.kind === 'thought') state.liveStream.thinking += p.text;
+          else if (p.kind === 'message') state.liveStream.message += p.text;
+          else if (p.kind === 'tool') state.liveStream.tool = p.text;
+          renderSteps(true);
+        }
+        break;
+      }
+      case 'workspace.search_files.result': {
+        renderMentionHints(p.files || []);
+        break;
+      }
+      case 'question.requested': {
+        state.pendingQuestions = state.pendingQuestions.filter((q) => q.id !== p.id);
+        state.pendingQuestions.push(p);
+        renderQuestionSheet();
+        break;
+      }
+      case 'question.resolved': {
+        state.pendingQuestions = state.pendingQuestions.filter((q) => q.id !== p.id);
+        renderQuestionSheet();
+        break;
+      }
+      case 'models.list.result': {
+        if (Array.isArray(p.models)) {
+          state.availableModels = p.models;
+          renderModelsSelect();
+        }
+        break;
+      }
+      case 'host.telemetry.result': {
+        state.hostTelemetry = p;
+        renderHostTelemetry();
+        break;
+      }
+      case 'env.list.result': {
+        state.envInfo = p;
+        renderEnvList();
+        break;
+      }
+      case 'schedules.list.result':
+      case 'schedules.updated':
+      case 'schedules.create.result':
+      case 'schedules.toggle.result':
+      case 'schedules.delete.result':
+      case 'schedules.run.result': {
+        if (Array.isArray(p.schedules)) {
+          state.schedules = p.schedules;
+          renderSchedulesList();
         }
         break;
       }
@@ -369,6 +500,16 @@
         break;
       }
       case 'error': {
+        if (env.reqId && imageWaiters.has(env.reqId)) {
+          const w = imageWaiters.get(env.reqId);
+          imageWaiters.delete(env.reqId);
+          w.resolve(null);
+        }
+        if (env.reqId && artifactWaiters.has(env.reqId)) {
+          const w = artifactWaiters.get(env.reqId);
+          artifactWaiters.delete(env.reqId);
+          w.resolve(null);
+        }
         toast(p.message || 'Ошибка запроса');
         break;
       }
@@ -381,15 +522,99 @@
       'ask-mobile': 'Ask Phone',
       'auto-safe': 'Auto-Safe',
       observe: 'Observe',
+      turbo: 'Turbo',
     };
     $('approvalModeBtn').textContent = labels[mode] || mode;
   }
 
   $('approvalModeBtn').addEventListener('click', () => {
-    const order = ['ask-mobile', 'auto-safe', 'observe'];
+    const order = ['ask-mobile', 'auto-safe', 'observe', 'turbo'];
     const next = order[(order.indexOf(state.approvalMode) + 1) % order.length];
     sendRpc('settings.set', { approvalMode: next });
   });
+
+  function renderModelsSelect() {
+    const sel = $('modelSelect');
+    if (!sel) return;
+    const opts = ['<option value="">Модель: Авто</option>']
+      .concat(
+        state.availableModels.map(
+          (m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`,
+        ),
+      )
+      .join('');
+    sel.innerHTML = opts;
+    if (state.selectedModel) sel.value = state.selectedModel;
+  }
+
+  $('modelSelect')?.addEventListener('change', (e) => {
+    const model = e.target.value || '';
+    state.selectedModel = model;
+    if (state.activeConvId) {
+      sendRpc('session.set_model', { conversationId: state.activeConvId, model });
+    } else {
+      sendRpc('settings.set', { defaultModel: model });
+    }
+    toast(`Модель: ${model || 'Авто'}`);
+  });
+
+  $('turboToggleBtn')?.addEventListener('click', () => {
+    state.newChatTurbo = !state.newChatTurbo;
+    const btn = $('turboToggleBtn');
+    if (btn) {
+      btn.textContent = state.newChatTurbo ? '⚡ Турбо' : '🛡 Обычный';
+      btn.classList.toggle('chip-live', state.newChatTurbo);
+    }
+  });
+
+  $('stopAgentBtn')?.addEventListener('click', () => {
+    if (!state.activeConvId) return;
+    sendRpc('chat.stop', { conversationId: state.activeConvId });
+    toast('Остановка агента…');
+  });
+
+  function renderPeerHostSelect() {
+    const sel = $('peerHostSelect');
+    if (!sel) return;
+    const onlinePeers = (state.lanPeers || []).filter((p) => p.status === 'connected');
+    if (!onlinePeers.length || state.activeConvId) {
+      sel.classList.add('hidden');
+      return;
+    }
+    sel.classList.remove('hidden');
+    sel.innerHTML = [
+      `<option value="">Этот ПК</option>`,
+      ...onlinePeers.map((p) => `<option value="${esc(p.peerId)}">💻 ${esc(p.machineName)}</option>`),
+    ].join('');
+    sel.value = onlinePeers.some((p) => p.peerId === state.newChatPeerId) ? state.newChatPeerId : '';
+  }
+
+  $('peerHostSelect')?.addEventListener('change', (e) => {
+    state.newChatPeerId = e.target.value || '';
+  });
+
+  function updateChatHeaderControls(explicitSummary) {
+    const cur = explicitSummary || state.sessions.find((s) => s.id === state.activeConvId);
+    const stopBtn = $('stopAgentBtn');
+    if (stopBtn) {
+      stopBtn.classList.toggle('hidden', cur?.status !== 'working');
+    }
+    const turboBtn = $('turboToggleBtn');
+    if (turboBtn) {
+      turboBtn.classList.toggle('hidden', Boolean(state.activeConvId));
+    }
+    renderPeerHostSelect();
+    const tokBadge = $('tokenBadge');
+    if (tokBadge) {
+      const ctxTok = cur?.tokens?.contextTokens || 0;
+      if (ctxTok > 0) {
+        tokBadge.textContent = `${Math.round(ctxTok / 1000)}k tok`;
+        tokBadge.classList.remove('hidden');
+      } else {
+        tokBadge.classList.add('hidden');
+      }
+    }
+  }
 
   function renderSessions() {
     $('sessCount').textContent = String(state.sessions.length);
@@ -404,7 +629,10 @@
       <div class="session-card ${s.id === state.activeConvId ? 'selected' : ''}" data-conv="${esc(s.id)}">
         <div class="session-head">
           <span class="session-title">${esc(s.title)}</span>
-          <span class="dot ${s.status === 'working' ? 'dot-live' : 'dot-warn'}"></span>
+          <div style="display:flex;align-items:center;gap:6px">
+            ${s.isRemotePeer && s.hostName ? `<span class="mono-tag" style="color:var(--cyan)">💻 ${esc(s.hostName)}</span>` : ''}
+            <span class="dot ${s.status === 'working' ? 'dot-live' : 'dot-warn'}"></span>
+          </div>
         </div>
         <div class="session-sub">
           <span>${esc(s.lastActivity)}</span>
@@ -425,17 +653,271 @@
     sendRpc('session.detail', { conversationId: convId });
   }
 
+  function normalizeImgTarget(raw) {
+    let s = String(raw || '').trim();
+    if (s.startsWith('<') && s.endsWith('>') && s.length > 2) s = s.slice(1, -1).trim();
+    return s.replace(/\s+"[^"]*"$/, '').trim();
+  }
+
+  function fileNameFromImg(raw) {
+    const clean = normalizeImgTarget(raw).replace(/\\/g, '/').replace(/^file:\/\//i, '').split(/[?#]/)[0];
+    const parts = clean.split('/').filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : 'image';
+  }
+
+  function decodeBase64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function requestImageChunkWs(rawPath, convId, chunkIndex) {
+    return new Promise((resolve) => {
+      const reqId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const timer = setTimeout(() => {
+        imageWaiters.delete(reqId);
+        resolve(null);
+      }, 15000);
+      imageWaiters.set(reqId, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+      });
+      const sent = sendRpc(
+        'session.image',
+        { path: rawPath, ...(convId ? { conversationId: convId } : {}), chunkIndex },
+        reqId,
+      );
+      if (!sent) {
+        clearTimeout(timer);
+        imageWaiters.delete(reqId);
+        resolve(null);
+      }
+    });
+  }
+
+  function loadRemoteImageUrl(rawPath, convId = state.activeConvId || '') {
+    const cleanPath = normalizeImgTarget(rawPath);
+    if (!cleanPath) return Promise.resolve('');
+    const key = `${convId}|${cleanPath}`;
+    if (imageUrlCache.has(key)) return Promise.resolve(imageUrlCache.get(key));
+    if (imageInFlight.has(key)) return imageInFlight.get(key);
+
+    const task = (async () => {
+      let blobUrl = '';
+      const isEdgeWorker = location.hostname.includes('workers.dev');
+      if (!isEdgeWorker && state.auth?.deviceToken) {
+        try {
+          const q = new URLSearchParams({ path: cleanPath });
+          if (convId) q.set('conversationId', convId);
+          const res = await fetch(`/api/mobile/image?${q.toString()}`, {
+            headers: { Authorization: `Bearer ${state.auth.deviceToken}` },
+          });
+          if (res.ok) {
+            const blob = await res.blob();
+            if (blob.size > 0) blobUrl = URL.createObjectURL(blob);
+          }
+        } catch {}
+      }
+
+      if (!blobUrl && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        try {
+          const parts = [];
+          let mimeType = 'image/png';
+          let totalChunks = 1;
+          for (let idx = 0; idx < totalChunks; idx++) {
+            const res = await requestImageChunkWs(cleanPath, convId, idx);
+            if (!res || !res.ok) {
+              parts.length = 0;
+              break;
+            }
+            if (res.mimeType) mimeType = res.mimeType;
+            totalChunks = Math.max(1, Math.min(512, Number(res.totalChunks) || 1));
+            if (res.base64Data) parts.push(decodeBase64ToBytes(res.base64Data));
+          }
+          if (parts.length > 0) {
+            const blob = new Blob(parts, { type: mimeType });
+            blobUrl = URL.createObjectURL(blob);
+          }
+        } catch {}
+      }
+
+      if (blobUrl) {
+        imageUrlCache.set(key, blobUrl);
+      }
+      return blobUrl;
+    })();
+
+    imageInFlight.set(key, task);
+    task.finally(() => imageInFlight.delete(key));
+    return task;
+  }
+
+  let currentLightboxPath = '';
+  async function openImageLightbox(rawPath, caption = '') {
+    const clean = normalizeImgTarget(rawPath);
+    if (!clean) return;
+    currentLightboxPath = clean;
+    $('lightboxTitle').textContent = caption || fileNameFromImg(clean);
+    $('lightboxImg').removeAttribute('src');
+    $('imageLightbox').classList.remove('hidden');
+    const url = await loadRemoteImageUrl(clean);
+    if (url && currentLightboxPath === clean) {
+      $('lightboxImg').src = url;
+    } else if (!url && currentLightboxPath === clean) {
+      toast('Не удалось загрузить изображение');
+    }
+  }
+
+  $('lightboxCloseBtn')?.addEventListener('click', () => $('imageLightbox').classList.add('hidden'));
+  $('artifactCloseBtn')?.addEventListener('click', () => $('artifactModal').classList.add('hidden'));
+  $('lightboxCopyBtn')?.addEventListener('click', () => {
+    if (!currentLightboxPath) return;
+    navigator.clipboard?.writeText(currentLightboxPath).then(() => toast('Путь скопирован')).catch(() => {});
+  });
+
+  function hydrateRemoteImages(container) {
+    if (!container) return;
+    container.querySelectorAll('[data-remote-img]').forEach((card) => {
+      const rawPath = card.getAttribute('data-remote-img') || '';
+      const imgEl = card.querySelector('img');
+      const statusEl = card.querySelector('.chat-img-loading');
+      if (!rawPath || !imgEl) return;
+      loadRemoteImageUrl(rawPath).then((url) => {
+        if (!url) {
+          if (statusEl) statusEl.textContent = `Ошибка загрузки: ${fileNameFromImg(rawPath)}`;
+          return;
+        }
+        imgEl.src = url;
+        imgEl.classList.remove('hidden');
+        if (statusEl) statusEl.remove();
+      });
+    });
+  }
+
+  function renderImageCardsHtml(items) {
+    if (!items.length) return '';
+    return `<div class="chat-img-grid">${items
+      .map(
+        (it) =>
+          `<button type="button" class="chat-img-card" data-remote-img="${esc(it.path)}" data-img-cap="${esc(it.caption)}">` +
+          `<div class="chat-img-stage"><span class="chat-img-loading muted" style="font-size:12px;">Загрузка ${esc(fileNameFromImg(it.path))}…</span><img class="hidden" alt="${esc(it.caption)}"></div>` +
+          `<div class="chat-img-cap">🖼 ${esc(it.caption || fileNameFromImg(it.path))}</div>` +
+          `</button>`,
+      )
+      .join('')}</div>`;
+  }
+
+  function renderRichContentWithImages(rawText) {
+    const text = String(rawText || '');
+    const re = /!\[([^\]]*)\]\(([^)]+)\)/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out += esc(text.slice(last, m.index));
+      const cap = (m[1] || '').trim();
+      const target = normalizeImgTarget(m[2]);
+      out += renderImageCardsHtml([{ path: target, caption: cap || fileNameFromImg(target) }]);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) out += esc(text.slice(last));
+    return out;
+  }
+
+  function renderArtifactsBar() {
+    const bar = $('artifactsBar');
+    if (!bar) return;
+    if (!state.artifacts.length) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.innerHTML = state.artifacts
+      .map((a) => {
+        const isImg = a.kind === 'image' || IMAGE_EXT_RE.test(a.fileName || '');
+        return `<button type="button" class="artifact-chip${isImg ? ' is-img' : ''}" data-art-name="${esc(a.fileName)}" data-art-img="${isImg ? '1' : '0'}">${isImg ? '🖼 ' : '📄 '}${esc(a.fileName)}</button>`;
+      })
+      .join('');
+    bar.querySelectorAll('.artifact-chip').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fileName = btn.getAttribute('data-art-name') || '';
+        const isImg = btn.getAttribute('data-art-img') === '1';
+        if (isImg) {
+          openImageLightbox(fileName, fileName);
+          return;
+        }
+        const art = await new Promise((resolve) => {
+          const reqId = `art_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const timer = setTimeout(() => {
+            artifactWaiters.delete(reqId);
+            resolve(null);
+          }, 12000);
+          artifactWaiters.set(reqId, {
+            resolve: (val) => {
+              clearTimeout(timer);
+              resolve(val);
+            },
+          });
+          sendRpc('session.artifact', { conversationId: state.activeConvId, fileName }, reqId);
+        });
+        $('artifactTitle').textContent = fileName;
+        const body = $('artifactBody');
+        body.innerHTML = art ? renderRichContentWithImages(art.content || '') : 'Не удалось загрузить файл.';
+        $('artifactModal').classList.remove('hidden');
+        hydrateRemoteImages(body);
+        body.querySelectorAll('.chat-img-card').forEach((card) => {
+          card.addEventListener('click', () =>
+            openImageLightbox(card.getAttribute('data-remote-img'), card.getAttribute('data-img-cap')),
+          );
+        });
+      });
+    });
+  }
+
+  function extractStepImages(step) {
+    const out = [];
+    const seen = new Set();
+    for (const m of step.media || []) {
+      const ref = (m.path || m.uri || '').trim();
+      if (ref && !seen.has(ref)) {
+        seen.add(ref);
+        out.push({ path: ref, caption: m.fileName || fileNameFromImg(ref) });
+      }
+    }
+    if (step.role === 'user' && step.content) {
+      let m;
+      USER_IMG_PATH_RE.lastIndex = 0;
+      while ((m = USER_IMG_PATH_RE.exec(step.content)) !== null) {
+        const p = (m[1] || '').trim();
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          out.push({ path: p, caption: fileNameFromImg(p) });
+        }
+      }
+    }
+    return out;
+  }
+
   function renderSteps(scrollBottom = false) {
     const stream = $('stepsStream');
     const visible = state.steps.filter((s) => s.role !== 'tool_result');
-    if (!visible.length) {
+    const liveHtml = state.liveStream
+      ? `<div class="stream-live-card"><div class="stream-live-head">⚡ Поток в реальном времени${state.liveStream.tool ? ' · ' + esc(state.liveStream.tool) : ''}</div>${state.liveStream.thinking ? `<div class="think-body">${esc(state.liveStream.thinking)}</div>` : ''}${state.liveStream.message ? `<div class="agent-reply">${esc(state.liveStream.message)}</div>` : ''}</div>`
+      : '';
+    if (!visible.length && !liveHtml) {
       stream.innerHTML = `<div class="muted">История шагов пуста. Напишите промпт внизу!</div>`;
       return;
     }
     stream.innerHTML = visible
       .map((s) => {
+        const mediaImgs = extractStepImages(s);
+        const mediaHtml = renderImageCardsHtml(mediaImgs);
         if (s.role === 'user') {
-          return `<div class="step-user">${esc(s.content)}</div>`;
+          return `<div class="step-user">${mediaHtml}${esc(s.content)}</div>`;
         }
         const thinkHtml = s.thinking
           ? `<details class="think-details"><summary>Размышление агента</summary><div class="think-body">${esc(s.thinking)}</div></details>`
@@ -443,10 +925,17 @@
         const toolsHtml = (s.toolCalls || [])
           .map((tc) => `<div class="tool-pill">${esc(tc.summary)}</div>`)
           .join('');
-        const bodyHtml = s.content ? `<div class="agent-reply">${esc(s.content)}</div>` : '';
-        return `<div class="step-agent">${thinkHtml}${toolsHtml}${bodyHtml}</div>`;
+        const bodyHtml = s.content ? `<div class="agent-reply">${renderRichContentWithImages(s.content)}</div>` : '';
+        return `<div class="step-agent">${thinkHtml}${toolsHtml}${mediaHtml}${bodyHtml}</div>`;
       })
-      .join('');
+      .join('') + liveHtml;
+
+    hydrateRemoteImages(stream);
+    stream.querySelectorAll('.chat-img-card').forEach((card) => {
+      card.addEventListener('click', () =>
+        openImageLightbox(card.getAttribute('data-remote-img'), card.getAttribute('data-img-cap')),
+      );
+    });
 
     if (scrollBottom) {
       stream.scrollTop = stream.scrollHeight;
@@ -457,13 +946,52 @@
   $('newSessionBtn').addEventListener('click', () => {
     state.activeConvId = null;
     state.steps = [];
-    $('chatHeader').textContent = 'Новая сессия Antigravity';
+    state.artifacts = [];
+    state.liveStream = null;
+    $('chatHeader').textContent = state.newChatTurbo ? 'Новый Турбо-чат' : 'Новая сессия';
+    updateChatHeaderControls(null);
+    renderArtifactsBar();
     renderSteps();
     switchTab('chat');
     $('promptInput').focus();
   });
 
   $('refreshSessionsBtn').addEventListener('click', () => sendRpc('sessions.list', {}));
+
+  let mentionTimer = null;
+  $('promptInput')?.addEventListener('input', (e) => {
+    const val = e.target.value || '';
+    const m = /(?:^|\s)@([^\s@]{1,40})$/.exec(val.slice(0, e.target.selectionStart || val.length));
+    clearTimeout(mentionTimer);
+    if (!m) {
+      $('mentionHints')?.classList.add('hidden');
+      return;
+    }
+    mentionTimer = setTimeout(() => {
+      sendRpc('workspace.search_files', { query: m[1], limit: 8 });
+    }, 220);
+  });
+
+  function renderMentionHints(files) {
+    const box = $('mentionHints');
+    if (!box) return;
+    if (!files.length) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    box.innerHTML = files
+      .map((f) => `<button type="button" class="mention-pill" data-path="${esc(f.path)}">@${esc(f.path)}</button>`)
+      .join('');
+    box.querySelectorAll('.mention-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const inp = $('promptInput');
+        inp.value = inp.value.replace(/@[^\s@]*$/, `@${btn.dataset.path} `);
+        box.classList.add('hidden');
+        inp.focus();
+      });
+    });
+  }
 
   document.querySelectorAll('.slash-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
@@ -478,12 +1006,18 @@
     const prompt = $('promptInput').value.trim();
     if (!prompt) return;
     $('promptInput').value = '';
+    $('mentionHints')?.classList.add('hidden');
     if (state.activeConvId) {
       state.steps.push({ stepIndex: 999999, role: 'user', content: prompt });
       renderSteps(true);
       sendRpc('chat.send', { conversationId: state.activeConvId, prompt });
     } else {
-      sendRpc('chat.new', { prompt });
+      sendRpc('chat.new', {
+        prompt,
+        ...(state.newChatPeerId ? { peerId: state.newChatPeerId } : {}),
+        turbo: state.newChatTurbo,
+        model: state.selectedModel || undefined,
+      });
     }
   });
 
@@ -648,6 +1182,123 @@
   $('btnAllowOnce').addEventListener('click', () => decideCurrent('allow'));
   $('btnAllowSession').addEventListener('click', () => decideCurrent('allow_session'));
   $('btnDenyTool').addEventListener('click', () => decideCurrent('deny'));
+
+  // Environment, Schedules & Host Telemetry Tab
+  function refreshEnvTab() {
+    sendRpc('host.telemetry', {});
+    sendRpc('env.list', {});
+    sendRpc('schedules.list', {});
+  }
+  $('refreshEnvBtn')?.addEventListener('click', refreshEnvTab);
+
+  function renderHostTelemetry() {
+    const box = $('hostTelemetryBox');
+    const t = state.hostTelemetry;
+    if (!box || !t) return;
+    const usedGb = ((t.usedMemBytes || 0) / (1024 ** 3)).toFixed(1);
+    const totalGb = ((t.totalMemBytes || 0) / (1024 ** 3)).toFixed(0);
+    const batt = t.battery ? ` • Батарея: ${t.battery.percent}%${t.battery.charging ? ' ⚡' : ''}` : '';
+    box.innerHTML = `<strong>${esc(t.hostname || 'Mac')}</strong> · CPU ${t.cpuPercent}% (${t.cpuCount} ядер) · RAM ${usedGb}/${totalGb} ГБ (${t.memPercent}%)${batt}`;
+  }
+
+  function renderSchedulesList() {
+    const box = $('schedulesList');
+    if (!box) return;
+    if (!state.schedules.length) {
+      box.innerHTML = '<div class="muted">Нет запланированных задач.</div>';
+      return;
+    }
+    box.innerHTML = state.schedules
+      .map(
+        (s) => `
+      <div class="session-card">
+        <div class="session-head">
+          <span class="session-title">${esc(s.name)}</span>
+          <button type="button" class="btn-ghost sm" data-sch-run="${esc(s.id)}">▶ Запуск</button>
+        </div>
+        <div class="session-sub"><span>${esc(s.cronExpr || 'каждые ' + s.intervalMinutes + ' мин')}</span><span>${esc(s.lastStatus)}</span></div>
+      </div>`,
+      )
+      .join('');
+    box.querySelectorAll('button[data-sch-run]').forEach((b) => {
+      b.addEventListener('click', () => sendRpc('schedules.run', { id: b.dataset.schRun }));
+    });
+  }
+
+  function renderEnvList() {
+    const box = $('envSummaryList');
+    const e = state.envInfo;
+    if (!box || !e) return;
+    const items = [];
+    for (const m of e.mcpServers || []) {
+      items.push(`<div class="session-card"><div class="session-head"><span class="session-title">MCP: ${esc(m.name)}</span><span class="mono-tag">${esc(m.transport)}</span></div></div>`);
+    }
+    for (const sk of (e.skills || []).slice(0, 12)) {
+      items.push(`<div class="session-card"><div class="session-head"><span class="session-title">Skill: ${esc(sk.name)}</span><span class="mono-tag">${esc(sk.source)}</span></div></div>`);
+    }
+    box.innerHTML = items.length ? items.join('') : '<div class="muted">MCP/скиллы не найдены.</div>';
+  }
+
+  // Interactive Question Modal
+  function renderQuestionSheet() {
+    const sheet = $('questionSheet');
+    const body = $('questionBody');
+    const q = state.pendingQuestions[0];
+    if (!sheet || !body || !q) {
+      sheet?.classList.add('hidden');
+      return;
+    }
+    sheet.classList.remove('hidden');
+    body.innerHTML = (q.questions || [])
+      .map(
+        (item, idx) => `
+      <div>
+        <div style="font-weight:600;margin-bottom:4px">${esc(item.question)}</div>
+        ${(item.options || [])
+          .map(
+            (opt) =>
+              `<button type="button" class="q-opt-btn ${state.questionSelections[idx] === opt ? 'selected' : ''}" data-qidx="${idx}" data-opt="${esc(opt)}">${esc(opt)}</button>`,
+          )
+          .join('')}
+        <input type="text" class="mono-input" style="margin-top:6px;width:100%" placeholder="Или свой ответ…" data-qcustom="${idx}" value="${esc(state.questionSelections['c' + idx] || '')}">
+      </div>`,
+      )
+      .join('');
+    body.querySelectorAll('button[data-qidx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.questionSelections[btn.dataset.qidx] = btn.dataset.opt;
+        renderQuestionSheet();
+      });
+    });
+    body.querySelectorAll('input[data-qcustom]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        state.questionSelections['c' + inp.dataset.qcustom] = inp.value;
+      });
+    });
+  }
+
+  $('btnForwardQuestion')?.addEventListener('click', () => {
+    const q = state.pendingQuestions[0];
+    if (!q) return;
+    sendRpc('question.forward_desktop', { id: q.id });
+    state.pendingQuestions.shift();
+    state.questionSelections = {};
+    renderQuestionSheet();
+  });
+
+  $('btnSubmitQuestion')?.addEventListener('click', () => {
+    const q = state.pendingQuestions[0];
+    if (!q) return;
+    const answers = (q.questions || []).map((item, idx) => {
+      const custom = (state.questionSelections['c' + idx] || '').trim();
+      return custom || state.questionSelections[idx] || item.options?.[0] || '';
+    });
+    sendRpc('question.answer', { id: q.id, answers });
+    state.pendingQuestions.shift();
+    state.questionSelections = {};
+    renderQuestionSheet();
+    toast('Ответ отправлен агенту');
+  });
 
   boot();
 })();

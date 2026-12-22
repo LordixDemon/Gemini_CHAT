@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show InternetAddress, RawDatagramSocket;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -68,6 +69,7 @@ class BridgeController extends ChangeNotifier {
   final ValueNotifier<bool> hasActiveMachineNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<int?> latencyNotifier = ValueNotifier<int?>(null);
   final ValueNotifier<String?> notificationOpenSessionNotifier = ValueNotifier<String?>(null);
+  final ValueNotifier<String?> sharedTextDraftNotifier = ValueNotifier<String?>(null);
 
   List<SavedMachine> savedMachines = [];
   SavedMachine? activeMachine;
@@ -85,11 +87,16 @@ class BridgeController extends ChangeNotifier {
   String currentDeviceId = '';
 
   String approvalMode = 'ask-mobile';
+  Map<String, String> sessionApprovalModes = {};
   List<ModelOption> availableModels = [];
   String selectedModel = '';
   String activeSessionModel = '';
   String hostDefaultModel = '';
   bool newChatTurbo = true;
+  List<LanPeerInfo> lanPeers = [];
+  String newChatPeerId = '';
+  List<LanPeerInfo> get connectedLanPeers =>
+      lanPeers.where((p) => p.isConnected).toList();
   List<SessionSummary> sessions = [];
   bool loadingSessions = false;
   bool sessionsFromCache = false;
@@ -97,6 +104,29 @@ class BridgeController extends ChangeNotifier {
   List<WorkspaceInfo> workspaces = [];
   String activeWorkspace = '';
   String selectedWorkspaceFilter = ''; // '' = all workspaces
+
+  final Map<String, LiveStreamState> _liveStreams = {};
+  LiveStreamState? get activeLiveStream =>
+      activeConversationId != null ? _liveStreams[activeConversationId!] : null;
+
+  List<WorkspaceFileEntry> mentionSuggestions = [];
+  bool searchingMentions = false;
+
+  List<QueuedOutboundItem> bridgeQueuedMessages = [];
+  List<SessionSummary> activeSubagents = [];
+  bool loadingSubagents = false;
+  String? inspectingSubagentId;
+  List<AgentStep> inspectingSubagentSteps = [];
+  bool loadingSubagentDetail = false;
+
+  List<ScheduledTaskItem> scheduledTasks = [];
+  bool loadingSchedules = false;
+
+  HostTelemetryInfo? hostTelemetry;
+  bool loadingTelemetry = false;
+
+  AgentEnvironmentInfo? agentEnvironment;
+  bool loadingEnvironment = false;
 
   double chatFontScale = 1.0;
   bool keepScreenOn = false;
@@ -199,6 +229,10 @@ class BridgeController extends ChangeNotifier {
   bool _disposed = false;
   final Map<String, List<Completer<String?>>> _artifactWaiters = {};
   final Map<String, Completer<Map<String, dynamic>?>> _uploadWaiters = {};
+  final Map<String, Completer<Map<String, dynamic>?>> _imageWaiters = {};
+  final Map<String, Uint8List> _imageMemoryCache = <String, Uint8List>{};
+  final Map<String, Future<Uint8List?>> _imageInFlight = {};
+  final Set<String> _subagentDetailReqIds = {};
   final List<PendingOutboundPrompt> _pendingPrompts = [];
   int _nextOptimisticSeq = AgentStep.optimisticStepIndex;
   final Map<int, int> _optimisticBaselineSeq = <int, int>{};
@@ -295,9 +329,8 @@ class BridgeController extends ChangeNotifier {
   }
 
   Future<T?> _invokeAndroidMethod<T>(String method, [Map<String, dynamic>? args]) async {
-    if (kIsWeb) return null;
+    if (kIsWeb || isFlutterTestRuntime) return null;
     try {
-      if (Platform.environment.containsKey('FLUTTER_TEST')) return null;
       return await _androidChannel.invokeMethod<T>(method, args);
     } catch (_) {
       return null;
@@ -360,9 +393,8 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _registerPlatformCallbacksIfSupported() {
-    if (kIsWeb) return;
+    if (kIsWeb || isFlutterTestRuntime) return;
     try {
-      if (Platform.environment.containsKey('FLUTTER_TEST')) return;
       _androidChannel.setMethodCallHandler((call) async {
         if (_disposed) return null;
         switch (call.method) {
@@ -383,10 +415,45 @@ class BridgeController extends ChangeNotifier {
               notificationOpenSessionNotifier.value = convId;
             }
             break;
+          case 'onSharedContent':
+            final args = call.arguments is Map ? call.arguments as Map : const {};
+            unawaited(_handleIncomingNativeShare(Map<String, dynamic>.from(args)));
+            break;
         }
         return null;
       });
     } catch (_) {}
+  }
+
+  Future<void> consumeInitialNativeShare() async {
+    final res = await _invokeAndroidMethod<Map<dynamic, dynamic>>('consumeInitialShare');
+    if (res != null) {
+      await _handleIncomingNativeShare(Map<String, dynamic>.from(res));
+    }
+  }
+
+  Future<void> _handleIncomingNativeShare(Map<String, dynamic> payload) async {
+    final text = (payload['text'] ?? '').toString().trim();
+    if (text.isNotEmpty) {
+      sharedTextDraftNotifier.value = text;
+    }
+    final files = payload['files'];
+    if (files is List && activeMachine != null) {
+      for (final raw in files.whereType<Map>()) {
+        final name = (raw['fileName'] ?? 'shared.bin').toString();
+        final mime = (raw['mimeType'] ?? '').toString();
+        final rawBytes = raw['bytes'];
+        Uint8List? bytes;
+        if (rawBytes is Uint8List) {
+          bytes = rawBytes;
+        } else if (rawBytes is List<int>) {
+          bytes = Uint8List.fromList(rawBytes);
+        }
+        if (bytes != null && bytes.isNotEmpty) {
+          await uploadAttachmentBytes(fileName: name, bytes: bytes, mimeType: mime);
+        }
+      }
+    }
   }
 
   void _refreshHttpClientIfOwned() {
@@ -702,7 +769,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   /// Connects to a saved machine using Epoch-Preemptive Smart Auto-Failover + Offline Cache Hydration + DHCP IP Healing.
-  Future<void> connectToMachine(SavedMachine machine) async {
+  Future<void> connectToMachine(SavedMachine machine, {bool preserveError = false}) async {
     if (_disposed) return;
     final epoch = ++_connectEpoch;
     _manualDisconnect = false;
@@ -734,7 +801,9 @@ class BridgeController extends ChangeNotifier {
     activeMachine = currentMachine;
     connectingMachineId = currentMachine.machineId;
     phase = ConnectionPhase.connecting;
-    lastError = null;
+    if (isSwitchingMachine || !preserveError) {
+      lastError = null;
+    }
     _emitChange();
 
     try {
@@ -889,6 +958,7 @@ class BridgeController extends ChangeNotifier {
       _attemptWatchdogTimer = null;
       _reconnectAttempts = 0;
       connectingMachineId = null;
+      lastError = null;
       phase = ConnectionPhase.connected;
       _lastInboundMs = DateTime.now().millisecondsSinceEpoch;
       _sendPing();
@@ -1048,7 +1118,7 @@ class BridgeController extends ChangeNotifier {
       _reconnectTimer = null;
       final m = activeMachine;
       if (m != null && !_manualDisconnect && !_disposed && !_appInBackground) {
-        unawaited(connectToMachine(m));
+        unawaited(connectToMachine(m, preserveError: true));
       }
     });
   }
@@ -1065,6 +1135,8 @@ class BridgeController extends ChangeNotifier {
     _stopResetTimer = null;
     stoppingSession = false;
     pairedDevices = [];
+    lanPeers = [];
+    newChatPeerId = '';
     currentDeviceId = '';
     sessions = [];
     availableModels = [];
@@ -1135,6 +1207,7 @@ class BridgeController extends ChangeNotifier {
     _socket = null;
     _failPendingArtifactWaiters();
     _failPendingUploadWaiters();
+    _failPendingImageWaiters();
     if (sub != null) {
       unawaited(
         sub
@@ -1175,6 +1248,13 @@ class BridgeController extends ChangeNotifier {
       if (!c.isCompleted) c.complete(null);
     }
     _uploadWaiters.clear();
+  }
+
+  void _failPendingImageWaiters() {
+    for (final c in _imageWaiters.values) {
+      if (!c.isCompleted) c.complete(null);
+    }
+    _imageWaiters.clear();
   }
 
   void _sendPing({Duration? customWatchdogTimeout}) {
@@ -1227,6 +1307,7 @@ class BridgeController extends ChangeNotifier {
           : <String, dynamic>{
               'prompt': item.prompt,
               'turbo': item.turbo,
+              if (item.peerId.isNotEmpty) 'peerId': item.peerId,
               if (item.model.isNotEmpty) 'model': item.model,
               if (item.workspace != null && item.workspace!.isNotEmpty) 'workspace': item.workspace,
             };
@@ -1272,11 +1353,10 @@ class BridgeController extends ChangeNotifier {
     hasActiveMachineNotifier.dispose();
     latencyNotifier.dispose();
     notificationOpenSessionNotifier.dispose();
-    if (!kIsWeb) {
+    sharedTextDraftNotifier.dispose();
+    if (!kIsWeb && !isFlutterTestRuntime) {
       try {
-        if (!Platform.environment.containsKey('FLUTTER_TEST')) {
-          _androidChannel.setMethodCallHandler(null);
-        }
+        _androidChannel.setMethodCallHandler(null);
       } catch (_) {}
     }
     if (_ownsHttpClient) {

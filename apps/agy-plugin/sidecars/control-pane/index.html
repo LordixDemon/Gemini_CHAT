@@ -18,11 +18,21 @@
           <div id="hostSubtitle" class="pane-sub">LAN Bridge активен</div>
         </div>
       </div>
-      <span id="clientsBadge" class="pill-count">0 онлайн</span>
+      <div style="display:flex;align-items:center;gap:6px">
+        <span id="peersBadge" class="pill-count pill-peer hidden">0 ПК</span>
+        <span id="clientsBadge" class="pill-count">0 онлайн</span>
+      </div>
     </header>
 
-    <div class="pane-scroll">
-      <!-- Pending Approvals Banner (shown only when a tool awaits decision) -->
+    <!-- Primary Sidecar Mode Tabs -->
+    <nav class="pane-tabs" role="tablist">
+      <button class="pane-tab active" data-pane-tab="cockpit">Чаты LAN</button>
+      <button class="pane-tab" data-pane-tab="peers">LAN Машины <span id="peersTabCount" class="tab-badge">0</span></button>
+      <button class="pane-tab" data-pane-tab="mobile">Телефон / QR</button>
+    </nav>
+
+    <!-- Global Pending Approvals & Questions Strip (visible across tabs) -->
+    <div id="globalAlertsWrap" class="global-alerts hidden">
       <section id="pendingBox" class="card gate-card hidden">
         <div class="section-head">
           <div style="display:flex;align-items:center;gap:6px">
@@ -34,6 +44,111 @@
         <div id="pendingList" class="stack"></div>
       </section>
 
+      <section id="questionsBox" class="card question-card hidden">
+        <div class="section-head">
+          <span class="card-title" style="color:var(--accent)">Вопрос от агента</span>
+          <span id="questionsCount" class="pill-count">1</span>
+        </div>
+        <div id="questionsList" class="stack"></div>
+      </section>
+    </div>
+
+    <!-- TAB 1: Remote & Local Chat Cockpit -->
+    <section id="tab-cockpit" class="pane-tab-panel cockpit-panel">
+      <!-- Sessions Directory Subview -->
+      <div id="cockpitSessionsView" class="cockpit-view">
+        <div class="cockpit-toolbar">
+          <div id="hostFilterBar" class="chip-scroll"></div>
+          <button id="newRemoteChatBtn" class="btn-primary xs">+ Новый чат</button>
+        </div>
+        <div id="cockpitSessionsList" class="pane-scroll"></div>
+      </div>
+
+      <!-- Active Chat Subview -->
+      <div id="cockpitChatView" class="cockpit-view hidden">
+        <div class="chat-head-bar">
+          <button id="backToSessionsBtn" class="btn-ghost xs" title="К списку чатов">←</button>
+          <div style="min-width:0;flex:1">
+            <div id="activeChatTitle" class="chat-title">Чат</div>
+            <div id="activeChatMeta" class="muted-small">Локально</div>
+          </div>
+          <button id="toggleToolsDrawerBtn" class="btn-ghost xs" title="Git и Терминал на этой машине">Git / Sh</button>
+          <button id="stopRemoteChatBtn" class="btn-danger-xs hidden">■ Стоп</button>
+        </div>
+
+        <div class="chat-controls-strip">
+          <select id="chatHostSelect" class="select-compact xs-sel hidden" title="Машина для нового чата"></select>
+          <select id="chatModelSelect" class="select-compact xs-sel" title="Модель">
+            <option value="">Модель: Авто</option>
+          </select>
+          <button id="chatTurboBtn" class="btn-ghost xs turbo-on" title="Турбо-режим для нового чата">⚡ Турбо</button>
+        </div>
+
+        <div id="chatArtifactsBar" class="artifacts-strip hidden"></div>
+
+        <!-- Collapsible Remote Git & Terminal Drawer -->
+        <div id="remoteToolsDrawer" class="tools-drawer hidden">
+          <div class="section-head" style="margin-bottom:6px">
+            <span class="card-title">Git и Терминал <span id="toolsHostLabel" class="muted-small"></span></span>
+            <button id="refreshRemoteGitBtn" class="btn-ghost xs">Обновить Git</button>
+          </div>
+          <div id="remoteGitBranch" class="muted-small" style="margin-bottom:5px"></div>
+          <div id="remoteGitFiles" class="stack" style="max-height:110px;overflow-y:auto;margin-bottom:6px"></div>
+          <pre id="remoteDiffOut" class="code-out hidden"></pre>
+          <form id="remoteTermForm" class="copy-row" style="margin-top:6px">
+            <input id="remoteTermInput" type="text" class="input-compact mono-url" placeholder="Команда на выбранной машине (например, git status)">
+            <button type="submit" class="btn-primary xs">Run</button>
+          </form>
+          <pre id="remoteTermOut" class="code-out hidden"></pre>
+        </div>
+
+        <div id="chatStepsList" class="chat-steps-scroll"></div>
+
+        <form id="remoteChatForm" class="chat-composer">
+          <textarea id="remotePromptInput" rows="2" placeholder="Написать в чат (Enter — отправить, Shift+Enter — новая строка)…"></textarea>
+          <button type="submit" id="remoteSendBtn" class="btn-primary">Отправить</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- TAB 2: LAN Peer Federation Management -->
+    <section id="tab-peers" class="pane-tab-panel pane-scroll hidden">
+      <section class="card">
+        <div class="section-head">
+          <span class="card-title">Поиск Antigravity в локальной сети</span>
+          <button id="discoverPeersBtn" class="btn-primary xs">Найти в LAN</button>
+        </div>
+        <div id="discoveredPeersList" class="stack">
+          <div class="muted-small">Нажмите «Найти в LAN», чтобы увидеть другие компьютеры с Antigravity Remote.</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <span class="card-title">Подключить машину по LAN (PIN или QR-ссылка)</span>
+        </div>
+        <div class="form-stack">
+          <input id="peerUrlInput" type="text" class="input-compact" placeholder="http://192.168.1.50:7443 (или вставьте QR-ссылку ниже)">
+          <div class="copy-row">
+            <input id="peerPinInput" type="text" inputmode="numeric" maxlength="7" class="input-compact" placeholder="6-значный PIN">
+            <button id="pairPeerBtn" class="btn-primary sm">Подключить</button>
+          </div>
+          <input id="peerQrInput" type="text" class="input-compact" placeholder="Или вставьте полную QR-ссылку /pair?t=... с другой машины">
+          <div id="peerPairMsg" class="muted-small hidden"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <span class="card-title">Подключённые LAN-машины</span>
+          <span id="pairedPeersCount" class="muted-small">0</span>
+        </div>
+        <div id="pairedPeersList" class="stack"></div>
+      </section>
+    </section>
+
+    <!-- TAB 3: Mobile Pairing, Settings & Cloudflare -->
+    <section id="tab-mobile" class="pane-tab-panel pane-scroll hidden">
       <!-- Pending File Changes Card ("Сохранить всё") -->
       <section id="changesBox" class="card hidden" style="border-color:rgba(16,185,129,0.45)">
         <div class="section-head">
@@ -76,18 +191,22 @@
         <div class="section-head">
           <span class="card-title">Режим проверки тулов (PreToolUse)</span>
         </div>
-        <div class="mode-grid" role="radiogroup" aria-label="Approval mode">
+        <div class="mode-grid mode-grid-4" role="radiogroup" aria-label="Approval mode">
+          <button class="mode-btn" data-mode="turbo">
+            <strong>Turbo</strong>
+            <span>Авто без задержек</span>
+          </button>
           <button class="mode-btn" data-mode="ask-mobile">
             <strong>Ask Phone</strong>
-            <span>Подтверждение на телефоне</span>
+            <span>Подтверждение</span>
           </button>
           <button class="mode-btn" data-mode="auto-safe">
             <strong>Auto-Safe</strong>
-            <span>Тесты авто, запись — телефон</span>
+            <span>Запись — вопрос</span>
           </button>
           <button class="mode-btn" data-mode="observe">
             <strong>Observe</strong>
-            <span>Только мониторинг и чат</span>
+            <span>Только чат</span>
           </button>
         </div>
       </section>
@@ -116,14 +235,22 @@
       <!-- Paired Devices -->
       <section class="card">
         <div class="section-head">
-          <span class="card-title">Привязанные устройства</span>
+          <span class="card-title">Привязанные устройства и LAN-пиры</span>
           <span id="pairedCount" class="muted-small">0</span>
         </div>
         <div id="devicesList" class="stack"></div>
       </section>
+    </section>
+
+    <!-- Artifact / Image Viewer Overlay -->
+    <div id="sidecarOverlay" class="overlay-modal hidden">
+      <div class="overlay-head">
+        <strong id="overlayTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Просмотр</strong>
+        <button id="overlayCloseBtn" class="btn-ghost xs">Закрыть</button>
+      </div>
+      <div id="overlayBody" class="overlay-body"></div>
     </div>
   </div>
   <script src="/pane.js"></script>
 </body>
 </html>
-

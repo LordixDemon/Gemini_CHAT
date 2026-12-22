@@ -2,31 +2,521 @@
   const $ = (id) => document.getElementById(id);
   const rpcFetch = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
 
+  let lastStatus = null;
   let lastQrUrl = '';
   let cfDirty = false;
+  let activeTab = 'cockpit';
+  let hostFilter = 'all'; // 'all' | 'local' | peerId
+  let activeConvId = null; // null when creating new chat or viewing list
+  let inChatView = false;
+  let activeDetail = null;
+  let activeChatStepsKey = '';
+  let newChatPeerId = ''; // '' = local
+  let newChatTurbo = true;
+  let sendingPrompt = false;
+  const imageDataCache = new Map();
+  const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$/i;
+  const USER_IMG_PATH_RE = /(?:^|:\s*|`|\()((?:file:\/\/)?(?:\/[^\s`)\]]+|\.antigravity-uploads\/[^\s`)\]]+)\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg))(?=`|\s|$|\))/gim;
 
   async function apiGet(path) {
     const res = await rpcFetch(path, { method: 'GET' });
     return res.json();
   }
 
-  async function apiAction(payload) {
+  async function apiAction(payload, rerenderStatus = true) {
     const res = await rpcFetch('/api/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const st = await res.json();
-    render(st);
-    return st;
+    const out = await res.json();
+    if (rerenderStatus) {
+      if (out?.status?.ok) render(out.status);
+      else if (out?.ok && out?.pairing) render(out);
+    }
+    return out;
+  }
+
+  async function callBridgeRpc(type, payload = {}) {
+    return apiAction({ action: 'rpc', type, payload }, false);
   }
 
   function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    return String(s ?? '').replace(
+      /[&<>"']/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+    );
+  }
+
+  function switchPaneTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll('.pane-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.paneTab === tab);
+    });
+    ['cockpit', 'peers', 'mobile'].forEach((name) => {
+      $(`tab-${name}`)?.classList.toggle('hidden', name !== tab);
+    });
+  }
+
+  document.querySelectorAll('.pane-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchPaneTab(btn.dataset.paneTab));
+  });
+
+  function getPeerIdFromConv(convId) {
+    const s = String(convId || '');
+    if (!s.startsWith('peer:')) return '';
+    const rest = s.slice(5);
+    const idx = rest.indexOf(':');
+    return idx > 0 ? rest.slice(0, idx) : '';
+  }
+
+  function currentTargetPeerId() {
+    if (activeConvId) return getPeerIdFromConv(activeConvId);
+    return newChatPeerId;
+  }
+
+  function currentHostLabel() {
+    const pid = currentTargetPeerId();
+    if (!pid) return lastStatus?.machineName || 'Этот ПК';
+    const peer = (lastStatus?.lanPeers || []).find((p) => p.peerId === pid);
+    return peer ? peer.machineName : pid;
+  }
+
+  function normalizeImgTarget(raw) {
+    let s = String(raw || '').trim();
+    if (s.startsWith('<') && s.endsWith('>') && s.length > 2) s = s.slice(1, -1).trim();
+    return s.replace(/\s+"[^"]*"$/, '').trim();
+  }
+
+  function fileNameFromImg(raw) {
+    const clean = normalizeImgTarget(raw).replace(/\\/g, '/').replace(/^file:\/\//i, '').split(/[?#]/)[0];
+    const parts = clean.split('/').filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : 'image';
+  }
+
+  async function loadSidecarImageUrl(rawPath, convId = activeConvId || '') {
+    const cleanPath = normalizeImgTarget(rawPath);
+    if (!cleanPath) return '';
+    const key = `${convId}|${cleanPath}`;
+    if (imageDataCache.has(key)) return imageDataCache.get(key);
+    const res = await apiAction(
+      { action: 'fetchImage', path: cleanPath, conversationId: convId, peerId: currentTargetPeerId() },
+      false,
+    );
+    if (!res?.ok || !res.base64Data) return '';
+    const dataUrl = `data:${res.mimeType || 'image/png'};base64,${res.base64Data}`;
+    imageDataCache.set(key, dataUrl);
+    return dataUrl;
+  }
+
+  function hydrateImages(container, convId = activeConvId || '') {
+    if (!container) return;
+    container.querySelectorAll('[data-img-src]').forEach((card) => {
+      const p = card.getAttribute('data-img-src') || '';
+      const img = card.querySelector('img');
+      const status = card.querySelector('.img-status');
+      if (!p || !img) return;
+      loadSidecarImageUrl(p, convId).then((url) => {
+        if (!url) {
+          if (status) status.textContent = `Не удалось загрузить ${fileNameFromImg(p)}`;
+          return;
+        }
+        img.src = url;
+        img.classList.remove('hidden');
+        if (status) status.remove();
+      });
+    });
+    container.querySelectorAll('.inline-img-card').forEach((card) => {
+      card.addEventListener('click', () =>
+        openImageOverlay(card.getAttribute('data-img-src'), card.getAttribute('data-img-cap'), convId),
+      );
+    });
+  }
+
+  async function openImageOverlay(rawPath, caption = '', convId = activeConvId || '') {
+    $('overlayTitle').textContent = caption || fileNameFromImg(rawPath);
+    $('overlayBody').innerHTML = `<div class="muted-small">Загрузка изображения…</div>`;
+    $('sidecarOverlay').classList.remove('hidden');
+    const url = await loadSidecarImageUrl(rawPath, convId);
+    if (url) {
+      $('overlayBody').innerHTML = `<img class="full-img" src="${url}" alt="${esc(caption)}">`;
+    } else {
+      $('overlayBody').innerHTML = `<div class="error-inline">Не удалось загрузить ${esc(fileNameFromImg(rawPath))}</div>`;
+    }
+  }
+
+  $('overlayCloseBtn')?.addEventListener('click', () => $('sidecarOverlay').classList.add('hidden'));
+
+  function renderImageCards(items) {
+    if (!items.length) return '';
+    return items
+      .map(
+        (it) =>
+          `<button type="button" class="inline-img-card" data-img-src="${esc(it.path)}" data-img-cap="${esc(it.caption)}">` +
+          `<span class="img-status muted-small" style="padding:14px">Загрузка ${esc(fileNameFromImg(it.path))}…</span>` +
+          `<img class="hidden" alt="${esc(it.caption)}">` +
+          `<span class="inline-img-cap">🖼 ${esc(it.caption || fileNameFromImg(it.path))}</span>` +
+          `</button>`,
+      )
+      .join('');
+  }
+
+  function renderRichMarkdownText(raw) {
+    const text = String(raw || '');
+    const re = /!\[([^\]]*)\]\(([^)]+)\)/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out += esc(text.slice(last, m.index));
+      const target = normalizeImgTarget(m[2]);
+      const cap = (m[1] || '').trim() || fileNameFromImg(target);
+      out += renderImageCards([{ path: target, caption: cap }]);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) out += esc(text.slice(last));
+    return out;
+  }
+
+  function extractStepImages(s) {
+    const out = [];
+    const seen = new Set();
+    for (const m of s.media || []) {
+      const ref = (m.path || m.uri || '').trim();
+      if (ref && !seen.has(ref)) {
+        seen.add(ref);
+        out.push({ path: ref, caption: m.fileName || fileNameFromImg(ref) });
+      }
+    }
+    if (s.role === 'user' && s.content) {
+      let m;
+      USER_IMG_PATH_RE.lastIndex = 0;
+      while ((m = USER_IMG_PATH_RE.exec(s.content)) !== null) {
+        const p = (m[1] || '').trim();
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          out.push({ path: p, caption: fileNameFromImg(p) });
+        }
+      }
+    }
+    return out;
+  }
+
+  function renderCockpitSessions(st) {
+    const peers = st.lanPeers || [];
+    const filterBar = $('hostFilterBar');
+    const filterItems = [
+      { id: 'all', label: 'Все чаты' },
+      { id: 'local', label: `Этот ПК` },
+      ...peers.map((p) => ({
+        id: p.peerId,
+        label: `${p.status === 'connected' ? '🟢 ' : '⚪ '}${p.machineName}`,
+      })),
+    ];
+    filterBar.innerHTML = filterItems
+      .map(
+        (f) =>
+          `<button type="button" class="filter-chip${hostFilter === f.id ? ' active' : ''}" data-host-filter="${esc(f.id)}">${esc(f.label)}</button>`,
+      )
+      .join('');
+    filterBar.querySelectorAll('[data-host-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hostFilter = btn.dataset.hostFilter;
+        if (lastStatus) renderCockpitSessions(lastStatus);
+      });
+    });
+
+    const allSessions = st.sessions || [];
+    const filtered = allSessions.filter((s) => {
+      if (hostFilter === 'all') return true;
+      if (hostFilter === 'local') return !s.isRemotePeer;
+      return s.hostId === hostFilter;
+    });
+
+    const listEl = $('cockpitSessionsList');
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="card"><div class="muted-small">${
+        peers.length === 0 && hostFilter !== 'local'
+          ? 'Нет чатов. Подключите другую машину во вкладке «LAN Машины» или начните новый чат.'
+          : 'Нет чатов для выбранного фильтра.'
+      }</div></div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((s) => {
+        const hostTag = s.isRemotePeer
+          ? `<span class="host-pill">💻 ${esc(s.hostName || 'LAN')}</span>`
+          : `<span class="host-pill local">Локально</span>`;
+        const statusCls = s.status === 'working' ? 'status-working' : '';
+        return `
+          <button type="button" class="session-item" data-open-conv="${esc(s.id)}">
+            <div class="session-top">
+              <span class="session-title">${esc(s.title || s.id)}</span>
+              ${hostTag}
+            </div>
+            <div class="device-meta">
+              <span class="${statusCls}">${esc(s.status || 'idle')}</span>
+              ${s.workspaceName ? ` · ${esc(s.workspaceName)}` : ''}
+              ${s.model ? ` · ${esc(s.model)}` : ''}
+            </div>
+            ${s.lastActivity ? `<div class="muted-small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.lastActivity)}</div>` : ''}
+          </button>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-open-conv]').forEach((btn) => {
+      btn.addEventListener('click', () => openCockpitChat(btn.dataset.openConv));
+    });
+  }
+
+  function renderModelAndHostSelectors() {
+    const st = lastStatus;
+    if (!st) return;
+    const peers = (st.lanPeers || []).filter((p) => p.status === 'connected');
+
+    const hostSel = $('chatHostSelect');
+    if (!activeConvId) {
+      hostSel.classList.remove('hidden');
+      hostSel.innerHTML = [
+        `<option value="">Этот ПК (${esc(st.machineName)})</option>`,
+        ...peers.map((p) => `<option value="${esc(p.peerId)}">💻 ${esc(p.machineName)}</option>`),
+      ].join('');
+      hostSel.value = newChatPeerId;
+    } else {
+      hostSel.classList.add('hidden');
+    }
+
+    const pid = currentTargetPeerId();
+    const peer = pid ? peers.find((p) => p.peerId === pid) : null;
+    const models = peer ? peer.availableModels || [] : st.availableModels || [];
+    const curModel =
+      activeDetail?.summary?.model ||
+      (peer ? peer.defaultModel || peer.resolvedDefaultModel : st.defaultModel || st.resolvedDefaultModel) ||
+      '';
+    const modelSel = $('chatModelSelect');
+    const opts = [`<option value="">Модель: Авто</option>`];
+    for (const m of models) {
+      opts.push(`<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`);
+    }
+    if (curModel && !models.some((m) => m.id === curModel)) {
+      opts.push(`<option value="${esc(curModel)}">${esc(curModel)}</option>`);
+    }
+    modelSel.innerHTML = opts.join('');
+    modelSel.value = curModel;
+
+    $('chatTurboBtn').classList.toggle('hidden', Boolean(activeConvId));
+    $('chatTurboBtn').classList.toggle('turbo-on', newChatTurbo);
+    $('chatTurboBtn').textContent = newChatTurbo ? '⚡ Турбо' : 'Обычный';
+  }
+
+  async function openCockpitChat(convId) {
+    activeConvId = convId;
+    inChatView = true;
+    activeDetail = null;
+    activeChatStepsKey = '';
+    $('cockpitSessionsView').classList.add('hidden');
+    $('cockpitChatView').classList.remove('hidden');
+    $('remoteToolsDrawer').classList.add('hidden');
+    $('chatStepsList').innerHTML = `<div class="muted-small">Загрузка истории чата…</div>`;
+    renderModelAndHostSelectors();
+    await refreshActiveChat(true);
+  }
+
+  function startNewCockpitChat() {
+    activeConvId = null;
+    inChatView = true;
+    activeDetail = null;
+    activeChatStepsKey = '';
+    if (hostFilter !== 'all' && hostFilter !== 'local') {
+      newChatPeerId = hostFilter;
+    } else {
+      newChatPeerId = '';
+    }
+    $('cockpitSessionsView').classList.add('hidden');
+    $('cockpitChatView').classList.remove('hidden');
+    $('remoteToolsDrawer').classList.add('hidden');
+    $('activeChatTitle').textContent = newChatTurbo ? 'Новый Турбо-чат' : 'Новый чат';
+    $('activeChatMeta').textContent = `Машина: ${currentHostLabel()}`;
+    $('stopRemoteChatBtn').classList.add('hidden');
+    $('chatArtifactsBar').classList.add('hidden');
+    $('chatStepsList').innerHTML = `<div class="muted-small">Выберите машину сверху и напишите промпт — чат запустится прямо на ней.</div>`;
+    renderModelAndHostSelectors();
+    $('remotePromptInput').focus();
+  }
+
+  async function refreshActiveChat(forceScroll = false) {
+    if (!inChatView || !activeConvId) return;
+    const res = await callBridgeRpc('session.detail', { conversationId: activeConvId, maxSteps: 120 });
+    const detail = res?.payload?.detail;
+    if (!detail) return;
+    activeDetail = detail;
+
+    const sum = detail.summary || {};
+    $('activeChatTitle').textContent = sum.title || activeConvId;
+    $('activeChatMeta').textContent = `${sum.isRemotePeer ? `💻 ${sum.hostName}` : 'Локально'} · ${sum.status || 'idle'}${sum.workspaceName ? ` · ${sum.workspaceName}` : ''}`;
+    $('stopRemoteChatBtn').classList.toggle('hidden', sum.status !== 'working');
+    renderModelAndHostSelectors();
+
+    // Artifacts bar
+    const arts = detail.artifacts || [];
+    const bar = $('chatArtifactsBar');
+    if (arts.length) {
+      bar.classList.remove('hidden');
+      bar.innerHTML = arts
+        .map((a) => {
+          const isImg = a.kind === 'image' || IMAGE_EXT_RE.test(a.fileName || '');
+          return `<button type="button" class="filter-chip" data-art-name="${esc(a.fileName)}" data-art-img="${isImg ? '1' : '0'}">${isImg ? '🖼 ' : '📄 '}${esc(a.fileName)}</button>`;
+        })
+        .join('');
+      bar.querySelectorAll('[data-art-name]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const name = btn.dataset.artName;
+          if (btn.dataset.artImg === '1') {
+            openImageOverlay(name, name, activeConvId);
+            return;
+          }
+          $('overlayTitle').textContent = name;
+          $('overlayBody').innerHTML = `<div class="muted-small">Загрузка документа…</div>`;
+          $('sidecarOverlay').classList.remove('hidden');
+          const artRes = await callBridgeRpc('session.artifact', {
+            conversationId: activeConvId,
+            fileName: name,
+          });
+          const body = $('overlayBody');
+          body.innerHTML = artRes?.payload?.artifact
+            ? renderRichMarkdownText(artRes.payload.artifact.content || '')
+            : '<div class="error-inline">Не удалось загрузить артефакт.</div>';
+          hydrateImages(body, activeConvId);
+        });
+      });
+    } else {
+      bar.classList.add('hidden');
+    }
+
+    const visible = (detail.steps || []).filter((s) => s.role !== 'tool_result');
+    const sig = `${activeConvId}|${visible.length}|${visible[visible.length - 1]?.seq || 0}|${(visible[visible.length - 1]?.content || '').length}`;
+    if (sig === activeChatStepsKey && !forceScroll) return;
+    activeChatStepsKey = sig;
+
+    const listEl = $('chatStepsList');
+    if (!visible.length) {
+      listEl.innerHTML = `<div class="muted-small">Сообщений пока нет.</div>`;
+      return;
+    }
+    listEl.innerHTML = visible
+      .map((s) => {
+        const imgsHtml = renderImageCards(extractStepImages(s));
+        if (s.role === 'user') {
+          return `<div class="msg-user">${imgsHtml}${esc(s.content || '')}</div>`;
+        }
+        const thinkHtml = s.thinking
+          ? `<details class="msg-think"><summary>Размышление</summary><div class="msg-think-body">${esc(s.thinking)}</div></details>`
+          : '';
+        const toolsHtml = (s.toolCalls || [])
+          .map((tc) => `<div class="msg-tool">${esc(tc.summary || tc.name)}</div>`)
+          .join('');
+        const bodyHtml = s.content ? `<div>${renderRichMarkdownText(s.content)}</div>` : '';
+        return `<div class="msg-agent">${thinkHtml}${toolsHtml}${imgsHtml}${bodyHtml}</div>`;
+      })
+      .join('');
+    hydrateImages(listEl, activeConvId);
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  async function refreshRemoteGit() {
+    const pid = currentTargetPeerId();
+    $('toolsHostLabel').textContent = `(${currentHostLabel()})`;
+    $('remoteGitBranch').textContent = 'Загрузка Git…';
+    const res = await callBridgeRpc('workspace.status', {
+      ...(pid ? { peerId: pid } : {}),
+      ...(activeConvId ? { conversationId: activeConvId } : {}),
+    });
+    const p = res?.payload || {};
+    $('remoteGitBranch').textContent = p.branch
+      ? `Ветка: ${p.branch} (${(p.files || []).length} изм.)`
+      : p.error || 'Git недоступен';
+    const filesEl = $('remoteGitFiles');
+    filesEl.innerHTML = (p.files || [])
+      .map(
+        (f) =>
+          `<button type="button" class="device-row" style="width:100%;cursor:pointer;color:var(--pane-text)" data-diff-path="${esc(f.path)}">` +
+          `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.path)}</span>` +
+          `<span class="muted-small">${esc(f.status)}</span>` +
+          `</button>`,
+      )
+      .join('');
+    filesEl.querySelectorAll('[data-diff-path]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const diffRes = await callBridgeRpc('workspace.diff', {
+          ...(pid ? { peerId: pid } : {}),
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          path: btn.dataset.diffPath,
+        });
+        const out = $('remoteDiffOut');
+        out.textContent = diffRes?.payload?.diff || '(пустой diff)';
+        out.classList.remove('hidden');
+      });
+    });
+  }
+
+  function renderPeersTab(st) {
+    const peers = st.lanPeers || [];
+    $('peersTabCount').textContent = String(peers.length);
+    $('pairedPeersCount').textContent = String(peers.length);
+    const onlineCount = peers.filter((p) => p.status === 'connected').length;
+    const badge = $('peersBadge');
+    if (peers.length > 0) {
+      badge.textContent = `${onlineCount}/${peers.length} LAN ПК`;
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+
+    const listEl = $('pairedPeersList');
+    if (!peers.length) {
+      listEl.innerHTML = `<div class="muted-small">Нет подключённых LAN-машин. Найдите компьютер выше или введите IP + PIN.</div>`;
+      return;
+    }
+    listEl.innerHTML = peers
+      .map(
+        (p) => `
+      <div class="device-row">
+        <div style="min-width:0;flex:1">
+          <div class="device-name">
+            ${p.status === 'connected' ? '🟢' : p.status === 'connecting' ? '🟡' : '⚪'} ${esc(p.machineName)}
+          </div>
+          <div class="device-meta">
+            ${esc(p.lanUrl)}${p.latencyMs ? ` · ${p.latencyMs}ms` : ''} · чатов: ${p.sessionCount || 0}
+          </div>
+          ${p.lastError ? `<div class="error-inline">${esc(p.lastError)}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:5px">
+          <button type="button" class="btn-ghost xs" data-open-peer="${esc(p.peerId)}">Чаты</button>
+          <button type="button" class="btn-danger-xs" data-remove-peer="${esc(p.peerId)}">Отвязать</button>
+        </div>
+      </div>`,
+      )
+      .join('');
+
+    listEl.querySelectorAll('[data-open-peer]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        hostFilter = btn.dataset.openPeer;
+        inChatView = false;
+        $('cockpitChatView').classList.add('hidden');
+        $('cockpitSessionsView').classList.remove('hidden');
+        switchPaneTab('cockpit');
+        if (lastStatus) renderCockpitSessions(lastStatus);
+      });
+    });
+    listEl.querySelectorAll('[data-remove-peer]').forEach((btn) => {
+      btn.addEventListener('click', () => apiAction({ action: 'removePeer', peerId: btn.dataset.removePeer }));
+    });
   }
 
   function render(st) {
     if (!st || !st.ok) return;
+    lastStatus = st;
 
     $('hostSubtitle').textContent = `${st.machineName} • :${st.port}`;
     $('clientsBadge').textContent = `${st.connectedClients.total} онлайн`;
@@ -82,8 +572,11 @@
       errBox.classList.add('hidden');
     }
 
-    // Pending Approvals
+    // Pending Approvals & Questions (local + federated LAN peers!)
     const pending = st.pendingApprovals || [];
+    const questions = st.pendingQuestions || [];
+    $('globalAlertsWrap').classList.toggle('hidden', pending.length === 0 && questions.length === 0);
+
     if (pending.length > 0) {
       $('pendingBox').classList.remove('hidden');
       $('pendingCount').textContent = String(pending.length);
@@ -96,18 +589,17 @@
         .map(
           (a) => `
         <div class="device-row">
-          <div>
-            <div class="device-name">${esc(a.toolName)}</div>
+          <div style="min-width:0;flex:1">
+            <div class="device-name">${a.isRemotePeer ? `<span class="host-pill">💻 ${esc(a.hostName)}</span> ` : ''}${esc(a.toolName)}</div>
             <div class="device-meta">${esc(a.summary)}</div>
           </div>
           <div style="display:flex;gap:5px">
             <button class="btn-danger-xs" data-apr="${esc(a.id)}" data-dec="deny">Deny</button>
-            <button class="btn-primary" style="padding:4px 8px;font-size:11px" data-apr="${esc(a.id)}" data-dec="allow">Allow</button>
+            <button class="btn-primary xs" data-apr="${esc(a.id)}" data-dec="allow">Allow</button>
           </div>
         </div>`,
         )
         .join('');
-
       $('pendingList').querySelectorAll('button[data-apr]').forEach((b) => {
         b.addEventListener('click', () =>
           apiAction({ action: 'decideApproval', id: b.dataset.apr, decision: b.dataset.dec }),
@@ -117,7 +609,48 @@
       $('pendingBox').classList.add('hidden');
     }
 
-    // Pending File Changes ("Сохранить всё")
+    if (questions.length > 0) {
+      $('questionsBox').classList.remove('hidden');
+      $('questionsCount').textContent = String(questions.length);
+      $('questionsList').innerHTML = questions
+        .map((q) => {
+          const firstQ = (q.questions || [])[0];
+          const opts = firstQ?.options || [];
+          return `
+            <div class="device-row" style="flex-direction:column;align-items:stretch;gap:6px">
+              <div class="device-name">${q.isRemotePeer ? `<span class="host-pill">💻 ${esc(q.hostName)}</span> ` : ''}${esc(firstQ?.question || q.summary || 'Вопрос агента')}</div>
+              <div style="display:flex;flex-wrap:wrap;gap:5px">
+                ${opts
+                  .map(
+                    (opt) =>
+                      `<button type="button" class="btn-primary xs" data-q-id="${esc(q.id)}" data-q-ans="${esc(opt)}">${esc(opt)}</button>`,
+                  )
+                  .join('')}
+                <button type="button" class="btn-ghost xs" data-q-fwd="${esc(q.id)}">На экран ПК</button>
+              </div>
+            </div>`;
+        })
+        .join('');
+      $('questionsList').querySelectorAll('[data-q-ans]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          await callBridgeRpc('question.answer', {
+            id: b.dataset.qId,
+            answers: [b.dataset.qAns],
+          });
+          poll();
+        });
+      });
+      $('questionsList').querySelectorAll('[data-q-fwd]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          await callBridgeRpc('question.forward_desktop', { id: b.dataset.qFwd });
+          poll();
+        });
+      });
+    } else {
+      $('questionsBox').classList.add('hidden');
+    }
+
+    // Pending File Changes
     const changes = st.pendingChanges || [];
     const changesBox = $('changesBox');
     if (changesBox) {
@@ -139,7 +672,6 @@
           </div>`,
           )
           .join('');
-
         $('changesList').querySelectorAll('button[data-rev-file]').forEach((b) => {
           b.addEventListener('click', () =>
             apiAction({ action: 'revertChanges', paths: [b.dataset.revFile] }),
@@ -172,11 +704,19 @@
         </div>`,
           )
           .join('')
-      : `<div class="muted-small">Нет привязанных телефонов. Отсканируйте QR-код выше.</div>`;
-
+      : `<div class="muted-small">Нет привязанных устройств. Отсканируйте QR-код выше.</div>`;
     $('devicesList').querySelectorAll('button[data-revoke]').forEach((btn) => {
-      btn.addEventListener('click', () => apiAction({ action: 'revokeDevice', deviceId: btn.dataset.revoke }));
+      btn.addEventListener('click', () =>
+        apiAction({ action: 'revokeDevice', deviceId: btn.dataset.revoke }),
+      );
     });
+
+    renderPeersTab(st);
+    if (!inChatView) {
+      renderCockpitSessions(st);
+    } else {
+      renderModelAndHostSelectors();
+    }
   }
 
   function toggleCfInputs() {
@@ -184,6 +724,165 @@
     $('cfWorkerFields').classList.toggle('hidden', mode !== 'edge-worker');
   }
 
+  // Cockpit Events
+  $('newRemoteChatBtn')?.addEventListener('click', startNewCockpitChat);
+  $('backToSessionsBtn')?.addEventListener('click', () => {
+    inChatView = false;
+    activeConvId = null;
+    $('cockpitChatView').classList.add('hidden');
+    $('cockpitSessionsView').classList.remove('hidden');
+    if (lastStatus) renderCockpitSessions(lastStatus);
+  });
+  $('chatHostSelect')?.addEventListener('change', (e) => {
+    newChatPeerId = e.target.value || '';
+    $('activeChatMeta').textContent = `Машина: ${currentHostLabel()}`;
+    renderModelAndHostSelectors();
+  });
+  $('chatTurboBtn')?.addEventListener('click', () => {
+    newChatTurbo = !newChatTurbo;
+    renderModelAndHostSelectors();
+  });
+  $('chatModelSelect')?.addEventListener('change', async (e) => {
+    const model = e.target.value || '';
+    const pid = currentTargetPeerId();
+    if (activeConvId) {
+      await callBridgeRpc('session.set_model', { conversationId: activeConvId, model });
+      await refreshActiveChat(false);
+    } else if (pid) {
+      await callBridgeRpc('session.set_model', { peerId: pid, model });
+    } else {
+      await callBridgeRpc('settings.set', { defaultModel: model });
+    }
+  });
+  $('stopRemoteChatBtn')?.addEventListener('click', async () => {
+    if (!activeConvId) return;
+    await callBridgeRpc('chat.stop', { conversationId: activeConvId });
+    await refreshActiveChat(false);
+  });
+  $('toggleToolsDrawerBtn')?.addEventListener('click', () => {
+    const drawer = $('remoteToolsDrawer');
+    drawer.classList.toggle('hidden');
+    if (!drawer.classList.contains('hidden')) {
+      void refreshRemoteGit();
+    }
+  });
+  $('refreshRemoteGitBtn')?.addEventListener('click', () => void refreshRemoteGit());
+  $('remoteTermForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const cmd = $('remoteTermInput').value.trim();
+    if (!cmd) return;
+    const pid = currentTargetPeerId();
+    const out = $('remoteTermOut');
+    out.textContent = `$ ${cmd}\nВыполнение на ${currentHostLabel()}…`;
+    out.classList.remove('hidden');
+    const res = await callBridgeRpc('terminal.exec', {
+      ...(pid ? { peerId: pid } : {}),
+      ...(activeConvId ? { conversationId: activeConvId } : {}),
+      command: cmd,
+    });
+    const p = res?.payload || {};
+    out.textContent = `$ ${cmd}\n${p.output || '(пусто)'}\n[exit ${p.exitCode ?? '?'} · ${p.durationMs ?? 0}ms]`;
+  });
+
+  $('remotePromptInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      $('remoteChatForm').requestSubmit();
+    }
+  });
+
+  $('remoteChatForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (sendingPrompt) return;
+    const input = $('remotePromptInput');
+    const prompt = input.value.trim();
+    if (!prompt) return;
+    sendingPrompt = true;
+    $('remoteSendBtn').disabled = true;
+    input.value = '';
+    try {
+      if (activeConvId) {
+        await callBridgeRpc('chat.send', { conversationId: activeConvId, prompt });
+        await refreshActiveChat(true);
+      } else {
+        const res = await callBridgeRpc('chat.new', {
+          prompt,
+          ...(newChatPeerId ? { peerId: newChatPeerId } : {}),
+          model: $('chatModelSelect').value || '',
+          turbo: newChatTurbo,
+        });
+        const newId = res?.payload?.conversationId;
+        if (newId) {
+          await openCockpitChat(newId);
+        }
+      }
+      void poll();
+    } finally {
+      sendingPrompt = false;
+      $('remoteSendBtn').disabled = false;
+    }
+  });
+
+  // LAN Peers Discovery & Pairing Events
+  $('discoverPeersBtn')?.addEventListener('click', async () => {
+    const btn = $('discoverPeersBtn');
+    const box = $('discoveredPeersList');
+    btn.disabled = true;
+    btn.textContent = 'Поиск…';
+    box.innerHTML = `<div class="muted-small">Сканирование локальной сети (UDP 7445)…</div>`;
+    try {
+      const res = await apiAction({ action: 'discoverPeers', timeoutMs: 1200 }, false);
+      const found = res?.discovered || [];
+      if (!found.length) {
+        box.innerHTML = `<div class="muted-small">Других Antigravity Bridge в LAN не найдено. Убедитесь, что на второй машине запущен Antigravity Remote, или введите IP:7443 вручную ниже.</div>`;
+      } else {
+        box.innerHTML = found
+          .map(
+            (m) => `
+          <div class="device-row">
+            <div>
+              <div class="device-name">💻 ${esc(m.machineName)} ${m.alreadyPaired ? '• <span style="color:#10B981">Уже привязан</span>' : ''}</div>
+              <div class="device-meta">${esc(m.lanUrl)}</div>
+            </div>
+            <button type="button" class="btn-primary xs" data-pick-lan="${esc(m.lanUrl)}">Выбрать</button>
+          </div>`,
+          )
+          .join('');
+        box.querySelectorAll('[data-pick-lan]').forEach((b) => {
+          b.addEventListener('click', () => {
+            $('peerUrlInput').value = b.dataset.pickLan;
+            $('peerPinInput').focus();
+          });
+        });
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Найти в LAN';
+    }
+  });
+
+  $('pairPeerBtn')?.addEventListener('click', async () => {
+    const msg = $('peerPairMsg');
+    msg.classList.remove('hidden');
+    msg.className = 'muted-small';
+    msg.textContent = 'Подключение к LAN-машине…';
+    const res = await apiAction({
+      action: 'pairPeer',
+      lanUrl: $('peerUrlInput').value.trim(),
+      pin: $('peerPinInput').value.trim(),
+      pairingInput: $('peerQrInput').value.trim(),
+    });
+    if (res?.ok) {
+      msg.textContent = `Подключено: ${res.peer?.machineName || 'LAN ПК'}`;
+      $('peerPinInput').value = '';
+      $('peerQrInput').value = '';
+    } else {
+      msg.className = 'error-inline';
+      msg.textContent = res?.error || 'Не удалось выполнить сопряжение';
+    }
+  });
+
+  // Mobile / Settings Events
   $('rotatePinBtn').addEventListener('click', () => apiAction({ action: 'rotatePin' }));
   $('allowAllBtn')?.addEventListener('click', () =>
     apiAction({ action: 'decideApproval', all: true, decision: 'allow' }),
@@ -192,11 +891,9 @@
   $('revertAllChangesBtn')?.addEventListener('click', () =>
     apiAction({ action: 'revertChanges', all: true }),
   );
-
   $('lanIpSelect').addEventListener('change', (e) => {
     apiAction({ action: 'updateSettings', settings: { preferredLanIp: e.target.value } });
   });
-
   $('copyUrlBtn').addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText($('pairUrlInput').value);
@@ -204,20 +901,17 @@
       setTimeout(() => ($('copyUrlBtn').textContent = 'Копия'), 1400);
     } catch {}
   });
-
   document.querySelectorAll('.mode-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       apiAction({ action: 'updateSettings', settings: { approvalMode: btn.dataset.mode } });
     });
   });
-
   $('cfModeSelect').addEventListener('change', () => {
     cfDirty = true;
     toggleCfInputs();
   });
   $('cfUrlInput').addEventListener('input', () => (cfDirty = true));
   $('cfSecretInput').addEventListener('input', () => (cfDirty = true));
-
   $('saveCfBtn').addEventListener('click', async () => {
     cfDirty = false;
     await apiAction({
@@ -234,10 +928,12 @@
     try {
       const st = await apiGet('/api/status');
       render(st);
+      if (inChatView && activeConvId) {
+        await refreshActiveChat(false);
+      }
     } catch {}
   }
 
   poll();
-  setInterval(poll, 2200);
+  setInterval(poll, 1800);
 })();
-

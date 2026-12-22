@@ -1,5 +1,10 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
+bool get isFlutterTestRuntime => !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
 
 class TelemetryColors {
   // Deep AMOLED-friendly Obsidian surface hierarchy
@@ -81,6 +86,31 @@ class TelemetryFormatters {
       return 'Диалог #$shortHash';
     }
     return s;
+  }
+
+  static String compactConnectionError(String? raw) {
+    final clean = (raw ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (clean.isEmpty) return 'Нет связи с ПК';
+    final lower = clean.toLowerCase();
+    if (lower.contains('connection refused')) {
+      return 'Сервер на ПК не отвечает (порт закрыт)';
+    }
+    if (lower.contains('timed out') || lower.contains('timeout')) {
+      return 'Превышено время ожидания ПК';
+    }
+    if (lower.contains('failed host lookup') || lower.contains('no address associated')) {
+      return 'Не удалось найти адрес ПК в сети';
+    }
+    if (lower.contains('network is unreachable') || lower.contains('no route to host')) {
+      return 'ПК недоступен в текущей сети';
+    }
+    if (lower.contains('connection reset') || lower.contains('broken pipe')) {
+      return 'Соединение с ПК прервалось';
+    }
+    if (lower.contains('401') || lower.contains('unauthorized') || lower.contains('token')) {
+      return 'Требуется повторная привязка (токен)';
+    }
+    return clean.length > 68 ? '${clean.substring(0, 65)}…' : clean;
   }
 }
 

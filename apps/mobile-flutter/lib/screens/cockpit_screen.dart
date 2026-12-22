@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -10,7 +12,10 @@ import '../widgets/git_diff_view.dart';
 import '../widgets/interactive_question_card.dart';
 import '../widgets/markdown_view.dart';
 import '../widgets/model_picker_sheet.dart';
+import '../widgets/remote_image_view.dart';
+import '../widgets/roadmap_sheets.dart';
 import '../widgets/sessions_view.dart';
+import '../widgets/sheet_chrome.dart';
 import '../widgets/terminal_view.dart';
 
 class CockpitScreen extends StatefulWidget {
@@ -33,14 +38,32 @@ class _CockpitScreenState extends State<CockpitScreen> {
     _lastMachineId = widget.controller.activeMachine?.machineId;
     widget.controller.addListener(_handleMachineChanged);
     widget.controller.notificationOpenSessionNotifier.addListener(_handleNotificationRoute);
+    widget.controller.sharedTextDraftNotifier.addListener(_handleSharedContentRoute);
     _handleNotificationRoute();
+    _handleSharedContentRoute();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(widget.controller.consumeInitialNativeShare());
+      }
+    });
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_handleMachineChanged);
     widget.controller.notificationOpenSessionNotifier.removeListener(_handleNotificationRoute);
+    widget.controller.sharedTextDraftNotifier.removeListener(_handleSharedContentRoute);
     super.dispose();
+  }
+
+  void _handleSharedContentRoute() {
+    final draft = widget.controller.sharedTextDraftNotifier.value;
+    if (draft == null || draft.isEmpty) return;
+    if (mounted) {
+      setState(() {
+        _tabIndex = 1;
+      });
+    }
   }
 
   void _handleMachineChanged() {
@@ -93,6 +116,47 @@ class _CockpitScreenState extends State<CockpitScreen> {
     setState(() => _tabIndex = 1);
   }
 
+  Widget _buildSessionsTab(BridgeController ctrl, {bool isActive = true}) {
+    return _ActiveTabScope(
+      listenable: ctrl,
+      isActive: isActive,
+      builder: (_) => SessionsView(
+        controller: ctrl,
+        onSelectSession: _selectSession,
+        onStartNewSession: _startNewSession,
+      ),
+    );
+  }
+
+  List<Widget> _buildDetailTabs(BridgeController ctrl, int activeDetailIndex) {
+    return [
+      _ActiveTabScope(
+        listenable: ctrl,
+        isActive: activeDetailIndex == 1,
+        builder: (_) => AgentChatView(
+          controller: ctrl,
+          onOpenArtifact: _openArtifactModal,
+          onOpenFileDiff: (path) {
+            ctrl.requestFileDiff(path);
+            setState(() => _tabIndex = 2);
+          },
+          onStartNewSession: _startNewSession,
+          isActiveTab: activeDetailIndex == 1,
+        ),
+      ),
+      _ActiveTabScope(
+        listenable: ctrl,
+        isActive: activeDetailIndex == 2,
+        builder: (_) => GitDiffView(controller: ctrl),
+      ),
+      _ActiveTabScope(
+        listenable: ctrl,
+        isActive: activeDetailIndex == 3,
+        builder: (_) => TerminalView(controller: ctrl),
+      ),
+    ];
+  }
+
   Future<void> _showApprovalModeSheet() async {
     HapticFeedback.selectionClick();
     final ctrl = widget.controller;
@@ -107,16 +171,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: TelemetryColors.borderStrong,
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                  ),
-                ),
+                const SheetDragHandle(),
                 const SizedBox(height: 16),
                 const Text(
                   'Режим проверки PreToolUse',
@@ -183,8 +238,26 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   Future<void> _openArtifactModal(String fileName) async {
     HapticFeedback.selectionClick();
+    if (isImagePathOrExt(fileName)) {
+      final imageGallery = widget.controller.activeArtifacts
+          .where((a) => a.isImage)
+          .map((a) => RemoteImageItem(path: a.fileName, caption: a.fileName))
+          .toList();
+      await showFullscreenImageViewer(
+        context,
+        widget.controller,
+        initialPath: fileName,
+        initialCaption: fileName,
+        gallery: imageGallery.isNotEmpty ? imageGallery : null,
+      );
+      return;
+    }
     final content = await widget.controller.fetchArtifactMarkdown(fileName);
     if (!mounted) return;
+    final text = content ?? 'Не удалось загрузить содержимое документа.';
+    final headings = extractMarkdownHeadings(text);
+    final headingKeys = <int, GlobalKey>{};
+
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -198,16 +271,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: TelemetryColors.borderStrong,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                ),
-              ),
+              const SheetDragHandle(),
               const SizedBox(height: 10),
               Row(
                 children: [
@@ -219,6 +283,25 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
                     ),
                   ),
+                  if (headings.length >= 2)
+                    TextButton.icon(
+                      onPressed: () => showMarkdownTocSheet(
+                        ctx,
+                        headings: headings,
+                        onSelectHeading: (h) {
+                          final targetCtx = headingKeys[h.index]?.currentContext;
+                          if (targetCtx != null) {
+                            Scrollable.ensureVisible(
+                              targetCtx,
+                              duration: const Duration(milliseconds: 280),
+                              curve: Curves.easeOutCubic,
+                            );
+                          }
+                        },
+                      ),
+                      icon: const Icon(Icons.toc_rounded, size: 18),
+                      label: const Text('Разделы'),
+                    ),
                   IconButton(
                     onPressed: () => Navigator.pop(ctx),
                     icon: const Icon(Icons.close_rounded),
@@ -231,7 +314,32 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   controller: scroll,
                   padding: const EdgeInsets.only(bottom: 24),
                   child: MarkdownBodyView(
-                    data: content ?? 'Не удалось загрузить содержимое документа.',
+                    data: text,
+                    headingKeys: headingKeys,
+                    imageBuilder: (_, target, alt) => RemoteImageThumbnail(
+                      controller: widget.controller,
+                      path: normalizeMarkdownImageTarget(target),
+                      caption: alt,
+                    ),
+                    onTapLink: (target, label) {
+                      if (isImagePathOrExt(target)) {
+                        showFullscreenImageViewer(
+                          ctx,
+                          widget.controller,
+                          initialPath: normalizeMarkdownImageTarget(target),
+                          initialCaption: label,
+                        );
+                      } else {
+                        Clipboard.setData(ClipboardData(text: target));
+                        ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                          SnackBar(
+                            content: Text('Ссылка скопирована: $label'),
+                            duration: const Duration(milliseconds: 1100),
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      }
+                    },
                   ),
                 ),
               ),
@@ -281,16 +389,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: TelemetryColors.borderStrong,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                    ),
-                  ),
+                  const SheetDragHandle(),
                   const SizedBox(height: 14),
                   const Text(
                     'Настройки пульта',
@@ -394,13 +493,64 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       style: const TextStyle(fontSize: 12, color: TelemetryColors.textSecondary),
                     ),
                     trailing: const Icon(Icons.chevron_right_rounded, color: TelemetryColors.textDim),
-                    onTap: () {
+                      onTap: () {
                       Navigator.pop(ctx);
                       showModelPickerSheet(
                         context,
                         ctrl,
                         onStartNewChatWithModel: _startNewSession,
                       );
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.schedule_rounded,
+                      color: TelemetryColors.cyan,
+                    ),
+                    title: const Text('Расписание задач (Cron)', style: TextStyle(fontSize: 14.5)),
+                    subtitle: Text(
+                      'Настроено задач: ${ctrl.scheduledTasks.length}',
+                      style: const TextStyle(fontSize: 12, color: TelemetryColors.textSecondary),
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded, color: TelemetryColors.textDim),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      showSchedulesSheet(context, ctrl);
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.memory_rounded,
+                      color: TelemetryColors.live,
+                    ),
+                    title: const Text('Среда агента и хост Mac', style: TextStyle(fontSize: 14.5)),
+                    subtitle: const Text(
+                      'MCP-серверы, скиллы, плагины, CPU/RAM и батарея',
+                      style: TextStyle(fontSize: 12, color: TelemetryColors.textSecondary),
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded, color: TelemetryColors.textDim),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      showAgentEnvironmentSheet(context, ctrl);
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.queue_rounded,
+                      color: TelemetryColors.warn,
+                    ),
+                    title: const Text('Очередь отправки', style: TextStyle(fontSize: 14.5)),
+                    subtitle: Text(
+                      'Сообщений в очереди: ${ctrl.totalQueuedCount}',
+                      style: const TextStyle(fontSize: 12, color: TelemetryColors.textSecondary),
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded, color: TelemetryColors.textDim),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      showPromptQueueSheet(context, ctrl);
                     },
                   ),
                 ],
@@ -636,116 +786,155 @@ class _CockpitScreenState extends State<CockpitScreen> {
             },
           ),
         ),
-        body: Stack(
-          children: [
-            IndexedStack(
-              index: _tabIndex,
+        body: LayoutBuilder(
+          builder: (context, constraints) {
+            final isWideLayout = constraints.maxWidth >= 840;
+            final detailPaneIndex = _tabIndex == 0 ? 1 : _tabIndex;
+
+            return Stack(
               children: [
-                _ActiveTabScope(
-                  listenable: ctrl,
-                  isActive: _tabIndex == 0,
-                  builder: (_) => SessionsView(
-                    controller: ctrl,
-                    onSelectSession: _selectSession,
-                    onStartNewSession: _startNewSession,
-                  ),
-                ),
-                _ActiveTabScope(
-                  listenable: ctrl,
-                  isActive: _tabIndex == 1,
-                  builder: (_) => AgentChatView(
-                    controller: ctrl,
-                    onOpenArtifact: _openArtifactModal,
-                    onOpenFileDiff: (path) {
-                      ctrl.requestFileDiff(path);
-                      setState(() => _tabIndex = 2);
-                    },
-                    onStartNewSession: _startNewSession,
-                    isActiveTab: _tabIndex == 1,
-                  ),
-                ),
-                _ActiveTabScope(
-                  listenable: ctrl,
-                  isActive: _tabIndex == 2,
-                  builder: (_) => GitDiffView(controller: ctrl),
-                ),
-                _ActiveTabScope(
-                  listenable: ctrl,
-                  isActive: _tabIndex == 3,
-                  builder: (_) => TerminalView(controller: ctrl),
-                ),
-              ],
-            ),
-            ListenableBuilder(
-              listenable: ctrl,
-              builder: (context, _) {
-                if (ctrl.pendingApprovals.isEmpty && ctrl.pendingQuestions.isEmpty) {
-                  return const SizedBox.shrink();
-                }
-                final activeQ = ctrl.pendingQuestions.isEmpty
-                    ? null
-                    : ctrl.pendingQuestions.firstWhere(
-                        (q) => q.conversationId == ctrl.activeConversationId,
-                        orElse: () => ctrl.pendingQuestions.first,
-                      );
-                return Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+                if (isWideLayout)
+                  Row(
                     children: [
-                      if (activeQ != null)
-                        PendingQuestionOverlayCard(
-                          question: activeQ,
-                          pendingTotal: ctrl.pendingQuestions.length,
-                          fontScale: ctrl.chatFontScale,
-                          onSubmit: (responses) =>
-                              ctrl.answerPendingQuestion(activeQ.id, responses),
-                          onForwardDesktop: () =>
-                              ctrl.forwardQuestionToDesktop(activeQ.id),
+                      SizedBox(
+                        width: 340,
+                        child: Container(
+                          decoration: const BoxDecoration(
+                            border: Border(right: BorderSide(color: TelemetryColors.border)),
+                          ),
+                          child: _buildSessionsTab(ctrl),
                         ),
-                      if (activeQ != null && ctrl.pendingApprovals.isNotEmpty)
-                        const SizedBox(height: 10),
-                      if (ctrl.pendingApprovals.isNotEmpty)
-                        ApprovalGateCard(
-                          request: ctrl.pendingApprovals.first,
-                          queue: ctrl.pendingApprovals,
-                          pendingTotal: ctrl.pendingApprovals.length,
-                          onDecide: (decision) =>
-                              ctrl.decideApproval(ctrl.pendingApprovals.first.id, decision),
-                          onDecideItem: ctrl.decideApproval,
-                          onDecideAll: ctrl.decideAllApprovals,
+                      ),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              decoration: const BoxDecoration(
+                                color: TelemetryColors.bgPanel,
+                                border: Border(bottom: BorderSide(color: TelemetryColors.border)),
+                              ),
+                              child: Row(
+                                children: [
+                                  _WidePaneTab(
+                                    label: 'Агент',
+                                    icon: Icons.auto_awesome_rounded,
+                                    selected: detailPaneIndex == 1,
+                                    onTap: () => setState(() => _tabIndex = 1),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _WidePaneTab(
+                                    label: 'Git Diff (${ctrl.gitFiles.length})',
+                                    icon: Icons.difference_outlined,
+                                    selected: detailPaneIndex == 2,
+                                    onTap: () {
+                                      setState(() => _tabIndex = 2);
+                                      ctrl.sendRpc('workspace.status', const {});
+                                    },
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _WidePaneTab(
+                                    label: 'Терминал',
+                                    icon: Icons.terminal_rounded,
+                                    selected: detailPaneIndex == 3,
+                                    onTap: () => setState(() => _tabIndex = 3),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Expanded(
+                              child: IndexedStack(
+                                index: detailPaneIndex - 1,
+                                children: _buildDetailTabs(ctrl, detailPaneIndex),
+                              ),
+                            ),
+                          ],
                         ),
+                      ),
+                    ],
+                  )
+                else
+                  IndexedStack(
+                    index: _tabIndex,
+                    children: [
+                      _buildSessionsTab(ctrl, isActive: _tabIndex == 0),
+                      ..._buildDetailTabs(ctrl, _tabIndex),
                     ],
                   ),
-                );
-              },
-            ),
-          ],
+                ListenableBuilder(
+                  listenable: ctrl,
+                  builder: (context, _) {
+                    if (ctrl.pendingApprovals.isEmpty && ctrl.pendingQuestions.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    final activeQ = ctrl.pendingQuestions.isEmpty
+                        ? null
+                        : ctrl.pendingQuestions.firstWhere(
+                            (q) => q.conversationId == ctrl.activeConversationId,
+                            orElse: () => ctrl.pendingQuestions.first,
+                          );
+                    return Positioned(
+                      left: isWideLayout ? 352 : 12,
+                      right: 12,
+                      bottom: 12,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (activeQ != null)
+                            PendingQuestionOverlayCard(
+                              question: activeQ,
+                              pendingTotal: ctrl.pendingQuestions.length,
+                              fontScale: ctrl.chatFontScale,
+                              onSubmit: (responses) =>
+                                  ctrl.answerPendingQuestion(activeQ.id, responses),
+                              onForwardDesktop: () =>
+                                  ctrl.forwardQuestionToDesktop(activeQ.id),
+                            ),
+                          if (activeQ != null && ctrl.pendingApprovals.isNotEmpty)
+                            const SizedBox(height: 10),
+                          if (ctrl.pendingApprovals.isNotEmpty)
+                            ApprovalGateCard(
+                              request: ctrl.pendingApprovals.first,
+                              queue: ctrl.pendingApprovals,
+                              pendingTotal: ctrl.pendingApprovals.length,
+                              onDecide: (decision) =>
+                                  ctrl.decideApproval(ctrl.pendingApprovals.first.id, decision),
+                              onDecideItem: ctrl.decideApproval,
+                              onDecideAll: ctrl.decideAllApprovals,
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
+            );
+          },
         ),
-        bottomNavigationBar: ListenableBuilder(
-          listenable: ctrl,
-          builder: (context, _) => _ModernBottomBar(
-            selectedIndex: _tabIndex,
-            workingCount: ctrl.sessions.where((s) => s.status == 'working').length,
-            gitCount: ctrl.gitFiles.length,
-            hasPendingApproval:
-                ctrl.pendingApprovals.isNotEmpty || ctrl.pendingQuestions.isNotEmpty,
-            onSelect: (idx) {
-              HapticFeedback.selectionClick();
-              if (idx == 1 &&
-                  !_creatingNewSession &&
-                  ctrl.activeConversationId == null &&
-                  ctrl.sessions.isNotEmpty) {
-                ctrl.openSession(ctrl.sessions.first.id);
-              }
-              setState(() => _tabIndex = idx);
-              if (idx == 0) ctrl.sendRpc('sessions.list', const {});
-              if (idx == 2) ctrl.sendRpc('workspace.status', const {});
-            },
-          ),
-        ),
+        bottomNavigationBar: MediaQuery.sizeOf(context).width >= 840
+            ? null
+            : ListenableBuilder(
+                listenable: ctrl,
+                builder: (context, _) => _ModernBottomBar(
+                  selectedIndex: _tabIndex,
+                  workingCount: ctrl.sessions.where((s) => s.status == 'working').length,
+                  gitCount: ctrl.gitFiles.length,
+                  hasPendingApproval:
+                      ctrl.pendingApprovals.isNotEmpty || ctrl.pendingQuestions.isNotEmpty,
+                  onSelect: (idx) {
+                    HapticFeedback.selectionClick();
+                    if (idx == 1 &&
+                        !_creatingNewSession &&
+                        ctrl.activeConversationId == null &&
+                        ctrl.sessions.isNotEmpty) {
+                      ctrl.openSession(ctrl.sessions.first.id);
+                    }
+                    setState(() => _tabIndex = idx);
+                    if (idx == 0) ctrl.sendRpc('sessions.list', const {});
+                    if (idx == 2) ctrl.sendRpc('workspace.status', const {});
+                  },
+                ),
+              ),
       ),
     );
   }
@@ -1021,6 +1210,61 @@ class _ModeOptionTile extends StatelessWidget {
               if (selected) Icon(Icons.check_circle_rounded, color: accent, size: 20),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WidePaneTab extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _WidePaneTab({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? TelemetryColors.accent.withValues(alpha: 0.16)
+              : TelemetryColors.bgElevated,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected
+                ? TelemetryColors.accent.withValues(alpha: 0.5)
+                : TelemetryColors.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color: selected ? TelemetryColors.accentBright : TelemetryColors.textSecondary,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? TelemetryColors.textPrimary : TelemetryColors.textSecondary,
+              ),
+            ),
+          ],
         ),
       ),
     );

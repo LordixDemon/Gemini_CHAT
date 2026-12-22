@@ -479,7 +479,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Text(
-                                  ctrl.lastError!,
+                                  TelemetryFormatters.compactConnectionError(ctrl.lastError),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     color: Color(0xFFFECDD3),
                                     fontSize: 13,
@@ -555,6 +557,23 @@ class _ConnectScreenState extends State<ConnectScreen> {
                               HapticFeedback.lightImpact();
                               ctrl.connectToMachine(m);
                             },
+                            onWake: m.macAddress.isNotEmpty
+                                ? () async {
+                                    HapticFeedback.lightImpact();
+                                    final sent = await ctrl.wakeMachine(m);
+                                    if (!context.mounted) return;
+                                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          sent
+                                              ? 'Magic Packet (WoL) отправлен на ${m.macAddress}'
+                                              : 'Не удалось отправить WoL-пакет',
+                                        ),
+                                        behavior: SnackBarBehavior.floating,
+                                      ),
+                                    );
+                                  }
+                                : null,
                             onEdit: () => _showEditMachineDialog(m),
                             onDelete: () {
                               HapticFeedback.selectionClick();

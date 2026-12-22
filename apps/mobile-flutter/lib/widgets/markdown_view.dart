@@ -13,6 +13,46 @@ import '../theme/telemetry_theme.dart';
 /// - GitHub-Flavored Alerts (`> [!IMPORTANT]`, `> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`, `> [!CAUTION]`) & Blockquotes
 /// - Bullet & numbered lists (`- `, `* `, `1. `)
 /// - Inline `**bold**`, `*italic*`, `` `code` ``, and clickable `[file](file:///...)` / `[url](https://...)` chips!
+class MarkdownHeadingItem {
+  final int index;
+  final int level;
+  final String text;
+
+  const MarkdownHeadingItem({
+    required this.index,
+    required this.level,
+    required this.text,
+  });
+}
+
+List<MarkdownHeadingItem> extractMarkdownHeadings(String raw) {
+  final lines = raw.replaceAll('\r\n', '\n').split('\n');
+  final out = <MarkdownHeadingItem>[];
+  var inFence = false;
+  for (final line in lines) {
+    final trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    final m = RegExp(r'^(#{1,3})\s+(.+)$').firstMatch(trimmed);
+    if (m != null) {
+      out.add(
+        MarkdownHeadingItem(
+          index: out.length,
+          level: m.group(1)!.length,
+          text: m.group(2)!.trim(),
+        ),
+      );
+    }
+  }
+  return out;
+}
+
+typedef MarkdownImageBuilder =
+    Widget Function(BuildContext context, String target, String alt);
+
 class MarkdownBodyView extends StatelessWidget {
   static const int _maxBlockCacheEntries = 96;
   static final LinkedHashMap<String, List<_MdBlock>> _blockCache =
@@ -22,6 +62,8 @@ class MarkdownBodyView extends StatelessWidget {
   final double fontSize;
   final Color textColor;
   final void Function(String target, String label)? onTapLink;
+  final MarkdownImageBuilder? imageBuilder;
+  final Map<int, GlobalKey>? headingKeys;
 
   const MarkdownBodyView({
     super.key,
@@ -29,6 +71,8 @@ class MarkdownBodyView extends StatelessWidget {
     this.fontSize = 14.5,
     this.textColor = TelemetryColors.textPrimary,
     this.onTapLink,
+    this.imageBuilder,
+    this.headingKeys,
   });
 
   List<_MdBlock> _getCachedBlocks(String raw) {
@@ -48,17 +92,31 @@ class MarkdownBodyView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final blocks = _getCachedBlocks(data);
+    var headingIdx = 0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         for (var i = 0; i < blocks.length; i++) ...[
           if (i > 0) SizedBox(height: blocks[i].topSpacing),
-          blocks[i].build(
-            context,
-            fontSize: fontSize,
-            textColor: textColor,
-            onTapLink: onTapLink,
-          ),
+          if (blocks[i] is _HeadingBlock && (blocks[i] as _HeadingBlock).level <= 3)
+            Container(
+              key: headingKeys?.putIfAbsent(headingIdx++, () => GlobalKey()),
+              child: blocks[i].build(
+                context,
+                fontSize: fontSize,
+                textColor: textColor,
+                onTapLink: onTapLink,
+                imageBuilder: imageBuilder,
+              ),
+            )
+          else
+            blocks[i].build(
+              context,
+              fontSize: fontSize,
+              textColor: textColor,
+              onTapLink: onTapLink,
+              imageBuilder: imageBuilder,
+            ),
         ],
       ],
     );
@@ -100,19 +158,35 @@ class MarkdownBodyView extends StatelessWidget {
         continue;
       }
 
-      // Fenced code block (3 or 4 backticks)
+      // Fenced code block (3 or 4 backticks; unpacks Antigravity ```carousel slides inline)
       final fenceMatch = RegExp(r'^(`{3,})(.*)$').firstMatch(trimmed);
       if (fenceMatch != null) {
         final fenceTicks = fenceMatch.group(1)!;
         final lang = fenceMatch.group(2)!.trim();
         final codeLines = <String>[];
         i++;
-        while (i < lines.length && !lines[i].trim().startsWith(fenceTicks)) {
+        while (i < lines.length && lines[i].trim() != fenceTicks && !lines[i].trim().startsWith(fenceTicks)) {
           codeLines.add(lines[i]);
           i++;
         }
         if (i < lines.length) i++; // skip closing fence
-        out.add(_CodeFenceBlock(language: lang, code: codeLines.join('\n')));
+        if (lang.toLowerCase() == 'carousel') {
+          final inner = codeLines.join('\n').replaceAll('<!-- slide -->', '\n');
+          out.addAll(_parseBlocks(inner));
+        } else {
+          out.add(_CodeFenceBlock(language: lang, code: codeLines.join('\n')));
+        }
+        continue;
+      }
+
+      // Standalone Markdown image block ![alt](target)
+      final imgMatch = RegExp(r'^!\[([^\]]*)\]\(([^)]+)\)$').firstMatch(trimmed);
+      if (imgMatch != null) {
+        out.add(_ImageBlock(
+          alt: imgMatch.group(1)!.trim(),
+          target: imgMatch.group(2)!.trim(),
+        ));
+        i++;
         continue;
       }
 
@@ -173,6 +247,7 @@ class MarkdownBodyView extends StatelessWidget {
               nextTrim.startsWith('```') ||
               nextTrim.startsWith('#') ||
               nextTrim.startsWith('>') ||
+              RegExp(r'^!\[([^\]]*)\]\(([^)]+)\)$').hasMatch(nextTrim) ||
               (nextTrim.contains('|') &&
                   i + 1 < lines.length &&
                   _isTableSeparatorLine(lines[i + 1])) ||
@@ -200,6 +275,7 @@ class MarkdownBodyView extends StatelessWidget {
             nextTrim.startsWith('```') ||
             nextTrim.startsWith('#') ||
             nextTrim.startsWith('>') ||
+            RegExp(r'^!\[([^\]]*)\]\(([^)]+)\)$').hasMatch(nextTrim) ||
             (nextTrim.contains('|') &&
                 i + 1 < lines.length &&
                 _isTableSeparatorLine(lines[i + 1])) ||
@@ -226,7 +302,56 @@ abstract class _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   });
+}
+
+class _ImageBlock extends _MdBlock {
+  final String alt;
+  final String target;
+
+  const _ImageBlock({required this.alt, required this.target}) : super(topSpacing: 10);
+
+  @override
+  Widget build(
+    BuildContext context, {
+    required double fontSize,
+    required Color textColor,
+    void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
+  }) {
+    if (imageBuilder != null) {
+      return imageBuilder(context, target, alt);
+    }
+    final caption = alt.isNotEmpty ? alt : target.split('/').last;
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTapLink == null ? null : () => onTapLink(target, caption),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: TelemetryColors.bgPanel,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: TelemetryColors.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.image_outlined, size: 16, color: TelemetryColors.cyan),
+            const SizedBox(width: 7),
+            Flexible(
+              child: Text(
+                caption,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: fontSize - 1, color: TelemetryColors.cyan),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _DividerBlock extends _MdBlock {
@@ -238,6 +363,7 @@ class _DividerBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     return const Padding(
       padding: EdgeInsets.symmetric(vertical: 4),
@@ -258,6 +384,7 @@ class _HeadingBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     final scale = level == 1
         ? 1.24
@@ -295,6 +422,7 @@ class _ParagraphBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     return SelectableText.rich(
       TextSpan(
@@ -315,6 +443,7 @@ class _QuoteBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     Color borderColor = TelemetryColors.accent;
     String? badgeLabel;
@@ -420,6 +549,7 @@ class _TableBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     final colCount = headers.length;
     if (colCount == 0) return const SizedBox.shrink();
@@ -522,6 +652,7 @@ class _ListItemBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     return Padding(
       padding: EdgeInsets.only(left: indent * 14.0),
@@ -566,6 +697,7 @@ class _CodeFenceBlock extends _MdBlock {
     required double fontSize,
     required Color textColor,
     void Function(String target, String label)? onTapLink,
+    MarkdownImageBuilder? imageBuilder,
   }) {
     final codeFontSize = (fontSize - 2.0).clamp(10.5, 16.0).toDouble();
     return _CollapsibleCodeFenceView(language: language, code: code, fontSize: codeFontSize);
@@ -938,7 +1070,7 @@ class CodeSyntaxHighlighter {
 }
 
 final RegExp _inlineTokenRe = RegExp(
-  r'`([^`\n]+)`|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*\n]+)\*',
+  r'`([^`\n]+)`|!?\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*\n]+)\*',
 );
 
 List<InlineSpan> _parseInlineSpans(
@@ -986,6 +1118,10 @@ List<InlineSpan> _parseInlineSpans(
         ),
       );
     } else if (linkLabel != null && linkTarget != null) {
+      final isImageTarget = RegExp(
+        r'\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$',
+        caseSensitive: false,
+      ).hasMatch(linkTarget.trim());
       final isFileOrInternal = linkTarget.startsWith('file://') ||
           linkTarget.startsWith('customization://') ||
           linkTarget.startsWith('sidecar://');
@@ -1020,9 +1156,13 @@ List<InlineSpan> _parseInlineSpans(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    isFileOrInternal ? Icons.insert_drive_file_outlined : Icons.open_in_new_rounded,
+                    isImageTarget
+                        ? Icons.image_outlined
+                        : isFileOrInternal
+                            ? Icons.insert_drive_file_outlined
+                            : Icons.open_in_new_rounded,
                     size: 11.5,
-                    color: TelemetryColors.accentBright,
+                    color: isImageTarget ? TelemetryColors.cyan : TelemetryColors.accentBright,
                   ),
                   const SizedBox(width: 3.5),
                   Flexible(

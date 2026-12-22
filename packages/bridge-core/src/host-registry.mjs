@@ -12,7 +12,19 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const HOST_TTL_MS = 24 * 60 * 60 * 1000; // 24h max retention for persisted LS endpoints
+const OPEN_WORKSPACE_TTL_MS = HOST_TTL_MS;
+const MAX_TRACKED_CONVERSATIONS = 500;
 const DAEMON_REFRESH_THROTTLE_MS = 2500;
+
+function setCappedMap(map, key, value, max = MAX_TRACKED_CONVERSATIONS) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 export function isUserWorkspacePath(rawPath) {
   if (!rawPath || typeof rawPath !== 'string' || !rawPath.trim()) return false;
@@ -199,14 +211,14 @@ export class HostRegistry {
           const canon = typeof lsAddr === 'string' ? canonicalizeLoopbackAddress(lsAddr) : '';
           const host = canon ? this.#knownHosts.get(canon) : null;
           if (convId && host) {
-            this.#conversationHosts.set(convId, host);
+            setCappedMap(this.#conversationHosts, convId, host);
           }
         }
       }
       if (parsed?.verifiedProjectIds && typeof parsed.verifiedProjectIds === 'object') {
         for (const [convId, pid] of Object.entries(parsed.verifiedProjectIds)) {
           if (convId && typeof pid === 'string' && pid) {
-            this.#verifiedProjectIds.set(convId, pid);
+            setCappedMap(this.#verifiedProjectIds, convId, pid);
           }
         }
       }
@@ -284,6 +296,7 @@ export class HostRegistry {
 
     let foundAnyDaemonDir = false;
     const livePorts = new Set();
+    const livePids = new Set();
 
     for (const surface of surfaces) {
       const daemonDir = join(this.#geminiDir, surface, 'daemon');
@@ -326,6 +339,7 @@ export class HostRegistry {
         }
 
         livePorts.add(httpPort);
+        livePids.add(pid);
 
         let procInfo = this.#pidInfoCache.get(pid);
         if (!procInfo) {
@@ -395,6 +409,18 @@ export class HostRegistry {
       }
     }
 
+    for (const pid of [...this.#pidInfoCache.keys()]) {
+      if (!livePids.has(pid) && (foundAnyDaemonDir || !this.#isProcessAlive(pid))) {
+        this.#pidInfoCache.delete(pid);
+      }
+    }
+
+    for (const [wp, ts] of [...this.#openWorkspaces.entries()]) {
+      if (now - ts > OPEN_WORKSPACE_TTL_MS) {
+        this.#openWorkspaces.delete(wp);
+      }
+    }
+
     if (mutated) {
       this.save();
     }
@@ -406,7 +432,7 @@ export class HostRegistry {
     if (!conversationId || !canon || !this.#knownHosts.has(canon)) {
       return false;
     }
-    this.#conversationHosts.set(conversationId, this.#knownHosts.get(canon) || host);
+    setCappedMap(this.#conversationHosts, conversationId, this.#knownHosts.get(canon) || host);
     return true;
   }
 
@@ -417,7 +443,7 @@ export class HostRegistry {
   setVerifiedProjectId(conversationId, projectId, { persist = true } = {}) {
     if (!conversationId) return;
     if (projectId) {
-      this.#verifiedProjectIds.set(conversationId, projectId);
+      setCappedMap(this.#verifiedProjectIds, conversationId, projectId);
     } else {
       this.#verifiedProjectIds.delete(conversationId);
     }
@@ -490,7 +516,7 @@ export class HostRegistry {
       };
       this.#knownHosts.set(record.lsAddress, record);
       if (convId) {
-        this.#conversationHosts.set(convId, record);
+        setCappedMap(this.#conversationHosts, convId, record);
       }
       this.save();
       return true;

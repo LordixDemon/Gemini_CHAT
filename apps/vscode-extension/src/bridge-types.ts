@@ -1,3 +1,15 @@
+export interface LanPeerSummary {
+  peerId: string;
+  machineName: string;
+  lanUrl: string;
+  status: 'connected' | 'connecting' | 'disconnected';
+  latencyMs: number | null;
+  lastError: string;
+  sessionCount: number;
+  availableModels?: Array<{ id: string; label: string; group?: string }>;
+  defaultModel?: string;
+}
+
 export interface BridgeControlStatus {
   ok: boolean;
   port: number;
@@ -14,7 +26,7 @@ export interface BridgeControlStatus {
     qrSvg: string;
   };
   settings: {
-    approvalMode: 'observe' | 'ask-mobile' | 'auto-safe';
+    approvalMode: 'observe' | 'ask-mobile' | 'auto-safe' | 'turbo';
     preferredLanIp: string;
     cloudflareMode: 'disabled' | 'edge-worker' | 'cloudflared';
     cloudflareEdgeUrl: string;
@@ -35,7 +47,21 @@ export interface BridgeControlStatus {
     lanDevices: Array<{ id: string; name: string; platform: string }>;
   };
   pairedDevices: Array<{ id: string; name: string; platform: string; lastSeenAt: number }>;
-  pendingApprovals: Array<{ id: string; toolName: string; summary: string }>;
+  lanPeers?: LanPeerSummary[];
+  pendingApprovals: Array<{
+    id: string;
+    toolName: string;
+    summary: string;
+    isRemotePeer?: boolean;
+    hostName?: string;
+  }>;
+  pendingQuestions?: Array<{
+    id: string;
+    summary?: string;
+    isRemotePeer?: boolean;
+    hostName?: string;
+    questions?: Array<{ question: string; options?: string[] }>;
+  }>;
   pendingChanges?: Array<{
     path: string;
     status: string;
@@ -44,7 +70,17 @@ export interface BridgeControlStatus {
   }>;
   lastTaskCompletedAt?: number;
   lastStopRequestedAt?: number;
-  sessions: Array<{ id: string; title: string; status: string; stepCount: number }>;
+  sessions: Array<{
+    id: string;
+    title: string;
+    status: string;
+    stepCount: number;
+    hostId?: string;
+    hostName?: string;
+    isRemotePeer?: boolean;
+    workspaceName?: string;
+    model?: string;
+  }>;
 }
 
 export interface BridgeHandle {
@@ -61,6 +97,11 @@ export interface BridgeHandle {
     decideApproval(payload: Record<string, unknown>): Promise<unknown>;
     saveChanges(paths?: string[]): Promise<BridgeControlStatus>;
     revertChanges(opts?: { paths?: string[]; all?: boolean }): Promise<BridgeControlStatus>;
+    discoverPeers(opts?: Record<string, unknown>): Promise<{ ok: boolean; discovered?: unknown[]; peers?: LanPeerSummary[] }>;
+    pairPeer(opts?: Record<string, unknown>): Promise<{ ok: boolean; error?: string; peer?: LanPeerSummary; status?: BridgeControlStatus }>;
+    removePeer(peerId: string): Promise<{ ok: boolean; status?: BridgeControlStatus }>;
+    callRpc(type: string, payload?: Record<string, unknown>, deviceName?: string): Promise<{ ok: boolean; type?: string; payload?: Record<string, unknown> }>;
+    fetchImage(opts: { path: string; conversationId?: string; peerId?: string }): Promise<{ ok: boolean; mimeType?: string; buffer?: Buffer; error?: string }>;
   };
   initialStatus: BridgeControlStatus;
 }

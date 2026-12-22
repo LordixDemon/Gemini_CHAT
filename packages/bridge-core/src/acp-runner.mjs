@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
+const MAX_ACP_LINE_BYTES = 16 * 1024 * 1024;
 const PREFERRED_SURFACES = ['antigravity', 'antigravity-ide', 'antigravity-cli'];
 
 function buildCleanAcpEnv(runtimeFile = '') {
@@ -52,6 +53,26 @@ function pickAllowOptionId(options) {
 export class AcpSessionRunner {
   /** @type {Map<string, any>} */
   #workers = new Map();
+  #exitHookAttached = false;
+  #onProcessExit = () => {
+    for (const worker of [...this.#workers.values()]) {
+      try {
+        worker.proc.kill('SIGTERM');
+      } catch {}
+    }
+  };
+
+  _attachExitHook() {
+    if (this.#exitHookAttached) return;
+    this.#exitHookAttached = true;
+    process.on('exit', this.#onProcessExit);
+  }
+
+  _detachExitHook() {
+    if (!this.#exitHookAttached) return;
+    this.#exitHookAttached = false;
+    process.off('exit', this.#onProcessExit);
+  }
 
   /**
    * @param {{
@@ -70,6 +91,7 @@ export class AcpSessionRunner {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.isSessionStopped = opts.isSessionStopped || null;
     this.onTurnActivity = opts.onTurnActivity || null;
+    this.onSessionUpdate = opts.onSessionUpdate || null;
     this.turboByDefault = opts.turboByDefault === true;
   }
 
@@ -152,13 +174,36 @@ export class AcpSessionRunner {
     };
 
     let stdoutBuf = '';
+    let droppingOversizedLine = false;
     proc.stdout.setEncoding('utf-8');
     proc.stdout.on('data', (chunk) => {
-      stdoutBuf += chunk;
-      let nl;
-      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
+      let rest = chunk;
+      while (rest.length > 0) {
+        if (droppingOversizedLine) {
+          const nlDrop = rest.indexOf('\n');
+          if (nlDrop === -1) return;
+          droppingOversizedLine = false;
+          rest = rest.slice(nlDrop + 1);
+          continue;
+        }
+        const nl = rest.indexOf('\n');
+        if (nl === -1) {
+          if (stdoutBuf.length + rest.length > MAX_ACP_LINE_BYTES) {
+            stdoutBuf = '';
+            droppingOversizedLine = true;
+          } else {
+            stdoutBuf += rest;
+          }
+          return;
+        }
+        const linePart = rest.slice(0, nl);
+        rest = rest.slice(nl + 1);
+        if (stdoutBuf.length + linePart.length > MAX_ACP_LINE_BYTES) {
+          stdoutBuf = '';
+          continue;
+        }
+        const line = (stdoutBuf + linePart).trim();
+        stdoutBuf = '';
         if (line) {
           this._handleWorkerLine(worker, line);
         }
@@ -177,6 +222,9 @@ export class AcpSessionRunner {
       if (this.#workers.get(appDataDirName) === worker) {
         this.#workers.delete(appDataDirName);
       }
+      if (this.#workers.size === 0) {
+        this._detachExitHook();
+      }
       const reason =
         errOrCode instanceof Error
           ? errOrCode.message
@@ -192,6 +240,7 @@ export class AcpSessionRunner {
     proc.on('close', onExit);
 
     this.#workers.set(appDataDirName, worker);
+    this._attachExitHook();
 
     worker.initPromise = this._rpc(
       worker,
@@ -264,7 +313,9 @@ export class AcpSessionRunner {
 
     // 3. Server->client streaming notification (`session/update`)
     if (msg.method === 'session/update' && msg.params?.sessionId) {
-      this.onTurnActivity?.(String(msg.params.sessionId));
+      const sid = String(msg.params.sessionId);
+      this.onTurnActivity?.(sid);
+      this.onSessionUpdate?.(msg.params);
     }
   }
 
@@ -327,12 +378,40 @@ export class AcpSessionRunner {
     if (this.#workers.get(worker.appDataDirName) === worker) {
       this.#workers.delete(worker.appDataDirName);
     }
+    if (this.#workers.size === 0) {
+      this._detachExitHook();
+    }
+    for (const [, waiter] of worker.pending.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('ACP worker terminated'));
+    }
+    worker.pending.clear();
     try {
       worker.proc.stdin?.end();
     } catch {}
+    let killTimer = null;
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+    if (worker.proc.exitCode === null && worker.proc.signalCode === null && !worker.proc.killed) {
+      worker.proc.once?.('exit', clearKillTimer);
+      worker.proc.once?.('close', clearKillTimer);
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        try {
+          worker.proc.kill('SIGKILL');
+        } catch {}
+      }, 1500);
+      killTimer.unref?.();
+    }
     try {
       worker.proc.kill('SIGTERM');
-    } catch {}
+    } catch {
+      clearKillTimer();
+    }
   }
 
   _enqueuePromptTurn(worker, sessionId, promptText) {

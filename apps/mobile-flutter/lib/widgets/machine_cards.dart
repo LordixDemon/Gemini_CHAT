@@ -1,6 +1,3 @@
-import 'dart:io' show Platform;
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../models/remote_models.dart';
@@ -107,6 +104,7 @@ class SavedMachineCard extends StatelessWidget {
   final bool isConnecting;
   final bool busy;
   final VoidCallback onConnect;
+  final VoidCallback? onWake;
   final VoidCallback? onEdit;
   final VoidCallback onDelete;
 
@@ -117,6 +115,7 @@ class SavedMachineCard extends StatelessWidget {
     this.isConnecting = false,
     required this.busy,
     required this.onConnect,
+    this.onWake,
     this.onEdit,
     required this.onDelete,
   });
@@ -152,7 +151,7 @@ class SavedMachineCard extends StatelessWidget {
       statusText = 'Офлайн';
     }
 
-    final isFlutterTest = !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+    final isFlutterTest = isFlutterTestRuntime;
 
     return Material(
       color: TelemetryColors.bgPanel,
@@ -320,6 +319,8 @@ class SavedMachineCard extends StatelessWidget {
                   onSelected: (action) {
                     if (action == 'connect') {
                       onConnect();
+                    } else if (action == 'wake') {
+                      onWake?.call();
                     } else if (action == 'edit') {
                       onEdit?.call();
                     } else if (action == 'delete') {
@@ -337,6 +338,17 @@ class SavedMachineCard extends StatelessWidget {
                         ],
                       ),
                     ),
+                    if (onWake != null && machine.macAddress.isNotEmpty)
+                      const PopupMenuItem(
+                        value: 'wake',
+                        child: Row(
+                          children: [
+                            Icon(Icons.power_settings_new_rounded, size: 18, color: TelemetryColors.live),
+                            SizedBox(width: 10),
+                            Text('Разбудить (WoL)'),
+                          ],
+                        ),
+                      ),
                     if (onEdit != null)
                       const PopupMenuItem(
                         value: 'edit',

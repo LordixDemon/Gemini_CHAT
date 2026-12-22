@@ -93,6 +93,7 @@ export class AgentDriver {
       idleTimeoutMs: opts.acpIdleTimeoutMs,
       isSessionStopped: opts.isSessionStopped,
       onTurnActivity: opts.onTurnActivity,
+      onSessionUpdate: opts.onSessionUpdate,
     });
   }
 
@@ -764,5 +765,55 @@ export class AgentDriver {
     const items = this.queuedMessages.get(conversationId) || [];
     this.queuedMessages.delete(conversationId);
     return items;
+  }
+
+  searchWorkspaceFiles(query = '', workspacePath = '', limit = 25) {
+    return this.#workspaceOps.searchFiles(query, workspacePath, limit);
+  }
+
+  listQueuedMessages(conversationId = '') {
+    const cleanConv = String(conversationId || '').trim();
+    const out = [];
+    for (const [convKey, items] of this.queuedMessages.entries()) {
+      if (cleanConv && convKey !== cleanConv) continue;
+      for (const item of items || []) {
+        out.push({
+          ...item,
+          conversationId: convKey,
+        });
+      }
+    }
+    return out.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  updateQueuedMessage(messageId, nextPrompt) {
+    const id = String(messageId || '').trim();
+    const prompt = String(nextPrompt || '').trim();
+    if (!id || !prompt) return null;
+    for (const [convKey, items] of this.queuedMessages.entries()) {
+      const idx = (items || []).findIndex((it) => it.id === id);
+      if (idx !== -1) {
+        const updated = { ...items[idx], prompt };
+        items[idx] = updated;
+        return { ...updated, conversationId: convKey };
+      }
+    }
+    return null;
+  }
+
+  cancelQueuedMessage(messageId) {
+    const id = String(messageId || '').trim();
+    if (!id) return { ok: false, removed: false };
+    for (const [convKey, items] of this.queuedMessages.entries()) {
+      const idx = (items || []).findIndex((it) => it.id === id);
+      if (idx !== -1) {
+        items.splice(idx, 1);
+        if (items.length === 0) {
+          this.queuedMessages.delete(convKey);
+        }
+        return { ok: true, removed: true, conversationId: convKey, messageId: id };
+      }
+    }
+    return { ok: false, removed: false, messageId: id };
   }
 }

@@ -47,6 +47,24 @@ html, body {
   flex-shrink: 0;
 }
 
+.metrics-strip {
+  padding: 4px 12px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--pane-muted);
+  background: var(--pane-bg);
+  border-bottom: 1px solid var(--pane-border);
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.metrics-strip.alert {
+  color: #FCA5A5;
+  background: rgba(239, 68, 68, 0.14);
+  border-bottom-color: var(--danger);
+}
+
 .title-row {
   display: flex;
   align-items: center;
@@ -408,12 +426,17 @@ html, body {
 /* Active Chat View */
 .chat-head-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--pane-border);
   background: var(--pane-surface);
   flex-shrink: 0;
+}
+.chat-head-title-wrap {
+  min-width: 110px;
+  flex: 1;
 }
 .chat-title {
   font-weight: 600;
@@ -597,8 +620,175 @@ html, body {
   border-radius: 6px;
 }
 
-  padding: 4px 8px;
-  font-size: 11px;
+.peer-health-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--pane-muted);
+  margin-top: 2px;
+}
+
+.badge-warn-xs {
+  display: inline-block;
+  background: rgba(245, 158, 11, 0.18);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+}
+
+.badge-danger-xs {
+  display: inline-block;
+  background: rgba(239, 68, 68, 0.18);
+  color: #FCA5A5;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+}
+
+.handoff-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.handoff-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--pane-text);
   cursor: pointer;
+}
+
+/* Global Inbox Status Filter Bar */
+.status-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--pane-border);
+  background: var(--pane-bg);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+.filter-chip.has-alert {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--warn);
+}
+.filter-chip.has-alert.active {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.badge-attention {
+  background: rgba(245, 158, 11, 0.22);
+  color: var(--warn);
+}
+.badge-question-xs {
+  display: inline-block;
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+}
+.session-item.needs-attention {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.session-item.is-error {
+  border-color: rgba(239, 68, 68, 0.5);
+}
+.status-error {
+  color: #FCA5A5;
+  font-weight: 600;
+}
+
+/* Active Chat Context Chip & Overlay */
+.ctx-chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--pane-border);
+  background: var(--pane-bg);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ctx-chip:hover {
+  border-color: var(--accent);
+}
+.ctx-bar {
+  display: block;
+  width: 100%;
+  min-width: 64px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.24);
+  overflow: hidden;
+}
+.ctx-bar-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+.ctx-chip.ctx-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--warn);
+}
+.ctx-bar-fill.ctx-warn {
+  background: var(--warn);
+}
+.ctx-chip.ctx-danger {
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #FCA5A5;
+}
+.ctx-bar-fill.ctx-danger {
+  background: var(--danger);
+}
+.ctx-overlay-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  white-space: normal;
+}
+.ctx-stats-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ctx-stat-label {
+  color: var(--pane-muted);
+}
+.ctx-stat-val {
+  font-family: var(--font-mono);
+  text-align: right;
+  color: var(--pane-text);
+}
+.ctx-bar-lg {
+  height: 6px;
+}
+.ctx-warn-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.14);
+  color: #FCA5A5;
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 

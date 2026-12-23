@@ -8,6 +8,7 @@
     reconnectTimer: null,
     sessions: [],
     activeConvId: null,
+    activeSummary: null,
     steps: [],
     pendingApprovals: [],
     pendingChanges: [],
@@ -35,6 +36,8 @@
   const imageWaiters = new Map();
   const artifactWaiters = new Map();
   const imageUrlCache = new Map();
+  const pendingRevokeUrls = new Set();
+  const MAX_IMAGE_URL_CACHE = 64;
   const imageInFlight = new Map();
   const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$/i;
   const USER_IMG_PATH_RE = /(?:^|:\s*|`|\()((?:file:\/\/)?(?:\/[^\s`)\]]+|\.antigravity-uploads\/[^\s`)\]]+)\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg))(?=`|\s|$|\))/gim;
@@ -66,6 +69,32 @@
 
   function esc(str) {
     return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function formatTokenLimit(n) {
+    const val = Number(n);
+    if (!Number.isFinite(val) || val <= 0) return '0';
+    if (val >= 1_000_000) return `${+(val / 1_000_000).toFixed(1)}M`;
+    if (val >= 1000) return `${Math.round(val / 1000)}k`;
+    return String(Math.round(val));
+  }
+
+  function computeContextStats(summary) {
+    const tok = summary?.tokens && typeof summary.tokens === 'object' ? summary.tokens : {};
+    const num = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const ctxTok = num(tok.contextTokens);
+    const ctxLimit = num(tok.contextLimit) || 1_000_000;
+    const input = num(tok.input);
+    const output = num(tok.output);
+    const cacheRead = num(tok.cacheRead);
+    const ratio = ctxLimit > 0 ? ctxTok / ctxLimit : 0;
+    const pct = Math.max(0, Math.round(ratio * 100));
+    const barPct = Math.max(0, Math.min(100, pct));
+    const tone = ratio > 0.75 ? 'ctx-danger' : ratio >= 0.65 ? 'ctx-warn' : '';
+    return { ctxTok, ctxLimit, input, output, cacheRead, ratio, pct, barPct, tone };
   }
 
   // Handle QR auto-pair token in query string (?pairToken=...)
@@ -283,6 +312,7 @@
         }
         if (Array.isArray(p.sessions)) {
           state.sessions = p.sessions;
+          syncActiveSummaryFromSessions();
           renderSessions();
           updateChatHeaderControls();
         }
@@ -319,6 +349,7 @@
       case 'sessions.list.result':
       case 'sessions.updated': {
         state.sessions = p.sessions || [];
+        syncActiveSummaryFromSessions();
         renderSessions();
         updateChatHeaderControls();
         break;
@@ -333,7 +364,9 @@
       }
       case 'session.detail.result': {
         if (p.detail) {
+          const prevConvId = state.activeConvId;
           state.activeConvId = p.detail.summary.id;
+          syncSummaryToState(p.detail.summary);
           state.steps = p.detail.steps || [];
           state.artifacts = p.detail.artifacts || [];
           state.liveStream = null;
@@ -343,6 +376,9 @@
           updateChatHeaderControls(p.detail.summary);
           renderArtifactsBar();
           renderSteps(true);
+          if (prevConvId !== state.activeConvId) {
+            flushRevocableImageUrls();
+          }
         }
         break;
       }
@@ -371,6 +407,7 @@
           );
           for (const st of p.steps) byKey.set(stepKey(st), st);
           state.steps = [...byKey.values()].sort((a, b) => stepKey(a) - stepKey(b));
+          if (p.summary) syncSummaryToState(p.summary);
           $('chatHeader').textContent = `${p.summary?.title || state.activeConvId} (${p.summary?.status || 'live'})`;
           updateChatHeaderControls(p.summary);
           renderSteps(true);
@@ -438,6 +475,25 @@
         }
         break;
       }
+      case 'session.handoff.result': {
+        if (p.ok && p.targetConversationId) {
+          $('contextModal')?.classList.add('hidden');
+          state.activeConvId = p.targetConversationId;
+          state.activeSummary = null;
+          state.steps = [];
+          state.artifacts = [];
+          state.liveStream = null;
+          updateChatHeaderControls(null);
+          renderArtifactsBar();
+          renderSteps();
+          sendRpc('sessions.list', {});
+          sendRpc('session.detail', { conversationId: p.targetConversationId });
+          toast('Открыт новый чат с саммари');
+        } else {
+          toast(p.error || p.message || 'Не удалось создать чат с саммари');
+        }
+        break;
+      }
       case 'chat.stop.result': {
         toast('Сессия остановлена');
         break;
@@ -447,12 +503,16 @@
         state.sessions = state.sessions.map((s) =>
           stoppedId === '*' || s.id === stoppedId ? { ...s, status: 'idle', lastActivity: 'Stopped' } : s,
         );
+        if (state.activeSummary && (stoppedId === '*' || state.activeSummary.id === stoppedId)) {
+          state.activeSummary = { ...state.activeSummary, status: 'idle', lastActivity: 'Stopped' };
+        }
         renderSessions();
         if (stoppedId === '*' || stoppedId === state.activeConvId) {
-          const cur = state.sessions.find((s) => s.id === state.activeConvId);
+          const cur = getActiveSummary();
           if (cur) {
             $('chatHeader').textContent = `${cur.title} (idle)`;
           }
+          updateChatHeaderControls(cur);
         }
         break;
       }
@@ -593,8 +653,56 @@
     state.newChatPeerId = e.target.value || '';
   });
 
+  function getPeerIdFromConv(convId) {
+    const s = String(convId || '');
+    if (!s.startsWith('peer:')) return '';
+    const rest = s.slice(5);
+    const idx = rest.indexOf(':');
+    return idx > 0 ? rest.slice(0, idx) : '';
+  }
+
+  function syncSummaryToState(summary) {
+    if (!summary || typeof summary !== 'object') return;
+    const targetId = summary.id || state.activeConvId;
+    if (!targetId) return;
+    const normalized = summary.id ? summary : { ...summary, id: targetId };
+    if (targetId === state.activeConvId) {
+      state.activeSummary = normalized;
+    }
+    const idx = state.sessions.findIndex((s) => s.id === targetId);
+    if (idx >= 0) {
+      state.sessions = state.sessions.map((s, i) => (i === idx ? { ...s, ...normalized } : s));
+    }
+  }
+
+  function syncActiveSummaryFromSessions() {
+    if (!state.activeConvId) return;
+    const found = state.sessions.find((s) => s.id === state.activeConvId);
+    if (!found) return;
+    const prev =
+      state.activeSummary && state.activeSummary.id === state.activeConvId
+        ? state.activeSummary
+        : null;
+    const next = { ...found };
+    if (!next.model && prev?.model) {
+      next.model = prev.model;
+    }
+    state.activeSummary = next;
+  }
+
+  function getActiveSummary() {
+    if (!state.activeConvId) return null;
+    if (state.activeSummary?.id === state.activeConvId) {
+      return state.activeSummary;
+    }
+    return state.sessions.find((s) => s.id === state.activeConvId) || null;
+  }
+
   function updateChatHeaderControls(explicitSummary) {
-    const cur = explicitSummary || state.sessions.find((s) => s.id === state.activeConvId);
+    const cur = explicitSummary !== undefined ? explicitSummary : getActiveSummary();
+    if (explicitSummary && explicitSummary.id === state.activeConvId) {
+      state.activeSummary = explicitSummary;
+    }
     const stopBtn = $('stopAgentBtn');
     if (stopBtn) {
       stopBtn.classList.toggle('hidden', cur?.status !== 'working');
@@ -605,16 +713,91 @@
     }
     renderPeerHostSelect();
     const tokBadge = $('tokenBadge');
+    const tokText = $('tokenBadgeText');
+    const barFill = $('contextBarFill');
     if (tokBadge) {
-      const ctxTok = cur?.tokens?.contextTokens || 0;
-      if (ctxTok > 0) {
-        tokBadge.textContent = `${Math.round(ctxTok / 1000)}k tok`;
-        tokBadge.classList.remove('hidden');
+      const stats = computeContextStats(cur);
+      if (state.activeConvId && stats.ctxTok > 0) {
+        const label = `${formatTokenLimit(stats.ctxTok)} / ${formatTokenLimit(stats.ctxLimit)} · ${stats.pct}%`;
+        if (tokText) tokText.textContent = label;
+        else tokBadge.textContent = label;
+        tokBadge.classList.remove('hidden', 'ctx-warn', 'ctx-danger');
+        if (stats.tone) tokBadge.classList.add(stats.tone);
+        if (barFill) {
+          barFill.style.width = `${stats.barPct}%`;
+          barFill.classList.remove('ctx-warn', 'ctx-danger');
+          if (stats.tone) barFill.classList.add(stats.tone);
+        }
       } else {
         tokBadge.classList.add('hidden');
+        tokBadge.classList.remove('ctx-warn', 'ctx-danger');
+        if (barFill) {
+          barFill.style.width = '0%';
+          barFill.classList.remove('ctx-warn', 'ctx-danger');
+        }
       }
     }
   }
+
+  function openContextModal() {
+    if (!state.activeConvId) return;
+    const modal = $('contextModal');
+    const statsEl = $('contextStats');
+    const warnEl = $('contextWarnBox');
+    if (!modal || !statsEl) return;
+    const stats = computeContextStats(getActiveSummary());
+    const fmt = (n) => esc((Number.isFinite(Number(n)) ? Math.round(Number(n)) : 0).toLocaleString('ru-RU'));
+    statsEl.innerHTML =
+      `<div class="context-stats-grid">` +
+      `<span class="context-stat-label">Контекст</span><span class="context-stat-val">${fmt(stats.ctxTok)} / ${fmt(stats.ctxLimit)}</span>` +
+      `<span class="context-stat-label">Заполнение</span><span class="context-stat-val">${esc(stats.pct)}%</span>` +
+      `<span class="context-stat-label">Input</span><span class="context-stat-val">${fmt(stats.input)}</span>` +
+      `<span class="context-stat-label">Output</span><span class="context-stat-val">${fmt(stats.output)}</span>` +
+      `<span class="context-stat-label">Cache Read</span><span class="context-stat-val">${fmt(stats.cacheRead)}</span>` +
+      `</div>` +
+      `<span class="ctx-bar context-progress-lg"><span class="ctx-bar-fill${stats.tone ? ` ${esc(stats.tone)}` : ''}" style="width:${esc(stats.barPct)}%"></span></span>`;
+    if (warnEl) {
+      if (stats.ratio > 0.75) {
+        warnEl.textContent = 'Контекст заполнен более чем на 75%. Рекомендуется сжать историю (/compact) или продолжить в новом чате с саммари.';
+        warnEl.classList.remove('hidden');
+      } else {
+        warnEl.textContent = '';
+        warnEl.classList.add('hidden');
+      }
+    }
+    modal.classList.remove('hidden');
+  }
+
+  $('tokenBadge')?.addEventListener('click', openContextModal);
+  $('contextCloseBtn')?.addEventListener('click', () => $('contextModal')?.classList.add('hidden'));
+  $('contextModal')?.addEventListener('click', (e) => {
+    if (e.target === $('contextModal')) $('contextModal').classList.add('hidden');
+  });
+  $('ctxCompactBtn')?.addEventListener('click', () => {
+    if (!state.activeConvId) return;
+    $('contextModal')?.classList.add('hidden');
+    state.steps.push({ stepIndex: 999999, role: 'user', content: '/compact' });
+    renderSteps(true);
+    sendRpc('chat.send', { conversationId: state.activeConvId, prompt: '/compact' });
+  });
+  $('ctxHandoffBtn')?.addEventListener('click', () => {
+    if (!state.activeConvId) return;
+    const activeSess = getActiveSummary();
+    const convPeerId = getPeerIdFromConv(state.activeConvId);
+    const targetPeerId = activeSess
+      ? (activeSess.isRemotePeer ? (activeSess.hostId || convPeerId) : '')
+      : convPeerId;
+    sendRpc('session.handoff', {
+      sourceConversationId: state.activeConvId,
+      targetPeerId,
+      targetWorkspace: activeSess?.workspaceHint || '',
+      includeSummary: true,
+      model: activeSess?.model || '',
+      turbo: true,
+    });
+    $('contextModal')?.classList.add('hidden');
+    toast('Создание нового чата с саммари…');
+  });
 
   function renderSessions() {
     $('sessCount').textContent = String(state.sessions.length);
@@ -649,8 +832,11 @@
 
   function openSession(convId) {
     state.activeConvId = convId;
+    state.activeSummary = state.sessions.find((s) => s.id === convId) || null;
+    updateChatHeaderControls(state.activeSummary);
     switchTab('chat');
     sendRpc('session.detail', { conversationId: convId });
+    flushRevocableImageUrls();
   }
 
   function normalizeImgTarget(raw) {
@@ -672,7 +858,7 @@
     return out;
   }
 
-  function requestImageChunkWs(rawPath, convId, chunkIndex) {
+  function requestImageChunkWs(rawPath, convId, chunkIndex, { thumb = false, maxWidth = 480 } = {}) {
     return new Promise((resolve) => {
       const reqId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const timer = setTimeout(() => {
@@ -687,7 +873,12 @@
       });
       const sent = sendRpc(
         'session.image',
-        { path: rawPath, ...(convId ? { conversationId: convId } : {}), chunkIndex },
+        {
+          path: rawPath,
+          ...(convId ? { conversationId: convId } : {}),
+          chunkIndex,
+          ...(thumb ? { thumb: true, maxWidth } : {}),
+        },
         reqId,
       );
       if (!sent) {
@@ -698,11 +889,42 @@
     });
   }
 
-  function loadRemoteImageUrl(rawPath, convId = state.activeConvId || '') {
+  function flushRevocableImageUrls() {
+    if (pendingRevokeUrls.size === 0) return;
+    const activeSrcs = new Set();
+    document.querySelectorAll('#stepsStream img, #artifactBody img, #lightboxImg').forEach((img) => {
+      const cur = img.currentSrc || '';
+      const attrSrc = img.getAttribute('src') || '';
+      const propSrc = img.src || '';
+      if (cur) activeSrcs.add(cur);
+      if (attrSrc) activeSrcs.add(attrSrc);
+      if (propSrc) activeSrcs.add(propSrc);
+    });
+    for (const u of [...pendingRevokeUrls]) {
+      if (!activeSrcs.has(u)) {
+        pendingRevokeUrls.delete(u);
+        try {
+          URL.revokeObjectURL(u);
+        } catch {}
+      }
+    }
+  }
+
+  function loadRemoteImageUrl(
+    rawPath,
+    convId = state.activeConvId || '',
+    { thumb = false, maxWidth = 480 } = {},
+  ) {
     const cleanPath = normalizeImgTarget(rawPath);
     if (!cleanPath) return Promise.resolve('');
-    const key = `${convId}|${cleanPath}`;
-    if (imageUrlCache.has(key)) return Promise.resolve(imageUrlCache.get(key));
+    const key = `${convId}|${cleanPath}|${thumb ? `t${maxWidth}` : 'full'}`;
+    if (imageUrlCache.has(key)) {
+      const hit = imageUrlCache.get(key);
+      imageUrlCache.delete(key);
+      imageUrlCache.set(key, hit);
+      pendingRevokeUrls.delete(hit);
+      return Promise.resolve(hit);
+    }
     if (imageInFlight.has(key)) return imageInFlight.get(key);
 
     const task = (async () => {
@@ -712,6 +934,10 @@
         try {
           const q = new URLSearchParams({ path: cleanPath });
           if (convId) q.set('conversationId', convId);
+          if (thumb) {
+            q.set('thumb', '1');
+            q.set('w', String(maxWidth));
+          }
           const res = await fetch(`/api/mobile/image?${q.toString()}`, {
             headers: { Authorization: `Bearer ${state.auth.deviceToken}` },
           });
@@ -728,7 +954,7 @@
           let mimeType = 'image/png';
           let totalChunks = 1;
           for (let idx = 0; idx < totalChunks; idx++) {
-            const res = await requestImageChunkWs(cleanPath, convId, idx);
+            const res = await requestImageChunkWs(cleanPath, convId, idx, { thumb, maxWidth });
             if (!res || !res.ok) {
               parts.length = 0;
               break;
@@ -745,7 +971,21 @@
       }
 
       if (blobUrl) {
+        if (imageUrlCache.has(key)) {
+          const prevUrl = imageUrlCache.get(key);
+          imageUrlCache.delete(key);
+          if (prevUrl && prevUrl !== blobUrl) pendingRevokeUrls.add(prevUrl);
+        } else {
+          while (imageUrlCache.size >= MAX_IMAGE_URL_CACHE) {
+            const oldestKey = imageUrlCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            const evictedUrl = imageUrlCache.get(oldestKey);
+            imageUrlCache.delete(oldestKey);
+            if (evictedUrl) pendingRevokeUrls.add(evictedUrl);
+          }
+        }
         imageUrlCache.set(key, blobUrl);
+        flushRevocableImageUrls();
       }
       return blobUrl;
     })();
@@ -763,7 +1003,7 @@
     $('lightboxTitle').textContent = caption || fileNameFromImg(clean);
     $('lightboxImg').removeAttribute('src');
     $('imageLightbox').classList.remove('hidden');
-    const url = await loadRemoteImageUrl(clean);
+    const url = await loadRemoteImageUrl(clean, state.activeConvId || '', { thumb: false });
     if (url && currentLightboxPath === clean) {
       $('lightboxImg').src = url;
     } else if (!url && currentLightboxPath === clean) {
@@ -771,8 +1011,17 @@
     }
   }
 
-  $('lightboxCloseBtn')?.addEventListener('click', () => $('imageLightbox').classList.add('hidden'));
-  $('artifactCloseBtn')?.addEventListener('click', () => $('artifactModal').classList.add('hidden'));
+  $('lightboxCloseBtn')?.addEventListener('click', () => {
+    $('imageLightbox').classList.add('hidden');
+    $('lightboxImg')?.removeAttribute('src');
+    flushRevocableImageUrls();
+  });
+  $('artifactCloseBtn')?.addEventListener('click', () => {
+    $('artifactModal').classList.add('hidden');
+    const body = $('artifactBody');
+    if (body) body.innerHTML = '';
+    flushRevocableImageUrls();
+  });
   $('lightboxCopyBtn')?.addEventListener('click', () => {
     if (!currentLightboxPath) return;
     navigator.clipboard?.writeText(currentLightboxPath).then(() => toast('Путь скопирован')).catch(() => {});
@@ -785,7 +1034,7 @@
       const imgEl = card.querySelector('img');
       const statusEl = card.querySelector('.chat-img-loading');
       if (!rawPath || !imgEl) return;
-      loadRemoteImageUrl(rawPath).then((url) => {
+      loadRemoteImageUrl(rawPath, state.activeConvId || '', { thumb: true, maxWidth: 480 }).then((url) => {
         if (!url) {
           if (statusEl) statusEl.textContent = `Ошибка загрузки: ${fileNameFromImg(rawPath)}`;
           return;
@@ -910,6 +1159,7 @@
       : '';
     if (!visible.length && !liveHtml) {
       stream.innerHTML = `<div class="muted">История шагов пуста. Напишите промпт внизу!</div>`;
+      flushRevocableImageUrls();
       return;
     }
     stream.innerHTML = visible
@@ -936,6 +1186,7 @@
         openImageLightbox(card.getAttribute('data-remote-img'), card.getAttribute('data-img-cap')),
       );
     });
+    flushRevocableImageUrls();
 
     if (scrollBottom) {
       stream.scrollTop = stream.scrollHeight;
@@ -945,6 +1196,7 @@
   // Send Prompt / New Session
   $('newSessionBtn').addEventListener('click', () => {
     state.activeConvId = null;
+    state.activeSummary = null;
     state.steps = [];
     state.artifacts = [];
     state.liveStream = null;

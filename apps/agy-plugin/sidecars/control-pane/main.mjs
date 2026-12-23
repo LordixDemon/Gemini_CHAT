@@ -18,7 +18,7 @@ const bridgeModulePath = initialBundleMtimeMs
   ? './bridge-bundle.mjs'
   : '../../../../packages/bridge-core/src/index.mjs';
 
-const { startOrAttachBridge } = await import(bridgeModulePath);
+const { readJsonBody, sendJson, startOrAttachBridge } = await import(bridgeModulePath);
 
 const bridgeOpts = {
   webClientDir: existsSync(join(__dirname, 'web-client')) ? join(__dirname, 'web-client') : undefined,
@@ -113,6 +113,8 @@ async function dispatchAction(body = {}) {
         path: body.path || '',
         conversationId: body.conversationId || '',
         peerId: body.peerId || '',
+        thumb: Boolean(body.thumb),
+        maxWidth: body.maxWidth || body.w,
       });
       if (!img.ok) {
         return { ok: false, error: img.error || 'Image unavailable' };
@@ -121,6 +123,7 @@ async function dispatchAction(body = {}) {
         ok: true,
         mimeType: img.mimeType,
         sizeBytes: img.buffer.length,
+        isThumbnail: Boolean(img.isThumbnail),
         base64Data: img.buffer.toString('base64'),
       };
     }
@@ -181,19 +184,29 @@ if (sidecarSdk?.SidecarApp) {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/api/status') {
-      const st = await bridgeHandle.client.getControlStatus();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(st));
+      try {
+        const st = await bridgeHandle.client.getControlStatus();
+        sendJson(res, 200, st);
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+      }
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/action') {
-      let raw = '';
-      req.on('data', (c) => (raw += c));
-      req.on('end', async () => {
-        const out = await dispatchAction(raw ? JSON.parse(raw) : {});
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(out));
-      });
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const status = err?.message === 'Payload too large' ? 413 : 400;
+        sendJson(res, status, { ok: false, error: err?.message || 'Invalid JSON body' });
+        return;
+      }
+      try {
+        const out = await dispatchAction(body);
+        sendJson(res, 200, out);
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+      }
       return;
     }
     res.writeHead(404).end('Not found');

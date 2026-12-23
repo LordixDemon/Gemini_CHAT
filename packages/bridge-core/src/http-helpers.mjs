@@ -5,8 +5,35 @@
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
+import { constants as zlibConstants, gzipSync } from 'node:zlib';
 
 export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+const GZIP_MIN_BYTES = 1024;
+
+export function acceptsGzip(req) {
+  const header = req?.headers?.['accept-encoding'];
+  if (!header || typeof header !== 'string') return false;
+  for (const rawPart of header.split(',')) {
+    const parts = rawPart.trim().split(';');
+    const coding = (parts[0] || '').trim().toLowerCase();
+    if (coding !== 'gzip' && coding !== 'x-gzip') continue;
+    let q = 1;
+    let qInvalid = false;
+    for (let i = 1; i < parts.length; i++) {
+      const kv = parts[i].trim().split('=');
+      if (kv[0]?.trim().toLowerCase() === 'q') {
+        const parsed = Number(kv[1]?.trim());
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          qInvalid = true;
+        } else {
+          q = parsed;
+        }
+      }
+    }
+    if (!qInvalid && q > 0) return true;
+  }
+  return false;
+}
 
 export function applyCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -14,12 +41,24 @@ export function applyCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-Secret');
 }
 
-export function sendJson(res, status, data) {
-  res.writeHead(status, {
+export function sendJson(res, status, data, req = null) {
+  const raw = Buffer.from(JSON.stringify(data), 'utf-8');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-  });
-  res.end(JSON.stringify(data));
+  };
+  let body = raw;
+  if (req && raw.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    const compressed = gzipSync(raw, { level: zlibConstants.Z_BEST_SPEED });
+    if (compressed.length < raw.length) {
+      body = compressed;
+      headers['Content-Encoding'] = 'gzip';
+      headers['Vary'] = 'Accept-Encoding';
+    }
+  }
+  headers['Content-Length'] = String(body.length);
+  res.writeHead(status, headers);
+  res.end(body);
 }
 
 export function extractBearerToken(req, url) {
@@ -81,24 +120,35 @@ export function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   });
 }
 
-export function serveStaticAsset(res, rootDir, fileName, contentType) {
+export function serveStaticAsset(res, rootDir, fileName, contentType, req = null) {
   const resolvedRoot = resolve(rootDir);
   const fullTarget = resolve(resolvedRoot, String(fileName || ''));
   const rel = relative(resolvedRoot, fullTarget);
 
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-    return sendJson(res, 403, { ok: false, error: 'Forbidden asset path' });
+    return sendJson(res, 403, { ok: false, error: 'Forbidden asset path' }, req);
   }
 
   if (!existsSync(fullTarget) || !statSync(fullTarget).isFile()) {
-    return sendJson(res, 404, { ok: false, error: `Missing asset ${fileName}` });
+    return sendJson(res, 404, { ok: false, error: `Missing asset ${fileName}` }, req);
   }
 
   const content = readFileSync(fullTarget);
-  res.writeHead(200, {
+  const headers = {
     'Content-Type': contentType,
     'Cache-Control': 'no-cache',
-  });
-  res.end(content);
+  };
+  let body = content;
+  if (req && content.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    const compressed = gzipSync(content, { level: zlibConstants.Z_BEST_SPEED });
+    if (compressed.length < content.length) {
+      body = compressed;
+      headers['Content-Encoding'] = 'gzip';
+      headers['Vary'] = 'Accept-Encoding';
+    }
+  }
+  headers['Content-Length'] = String(body.length);
+  res.writeHead(200, headers);
+  res.end(body);
 }
 

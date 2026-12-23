@@ -13,6 +13,25 @@ extension _BridgeControllerInbound on BridgeController {
     }
   }
 
+  bool _resolveMapWaiter(
+    Map<String, Completer<Map<String, dynamic>?>> waiters,
+    String? reqId,
+    Map<String, dynamic> payload,
+  ) {
+    if (reqId != null && waiters.containsKey(reqId)) {
+      final waiter = waiters.remove(reqId)!;
+      if (!waiter.isCompleted) waiter.complete(payload);
+      return true;
+    }
+    if ((reqId == null || reqId.isEmpty) && waiters.length == 1) {
+      final key = waiters.keys.first;
+      final waiter = waiters.remove(key)!;
+      if (!waiter.isCompleted) waiter.complete(payload);
+      return true;
+    }
+    return false;
+  }
+
   void _resolveArtifactWaiter(String? fileName, String? content) {
     if (fileName != null && _artifactWaiters.containsKey(fileName)) {
       final bucket = _artifactWaiters[fileName]!;
@@ -91,16 +110,14 @@ extension _BridgeControllerInbound on BridgeController {
     var idx = -1;
     if (reqId != null && reqId.isNotEmpty) {
       idx = _pendingPrompts.indexWhere((x) => x.reqId == reqId);
-    }
-    if (idx == -1 && convId != null && convId.isNotEmpty) {
+    } else if (convId != null && convId.isNotEmpty) {
       idx = _pendingPrompts.indexWhere((x) => x.conversationId == convId);
     }
-    if (idx == -1) {
-      idx = 0;
-    }
+    if (idx == -1) return null;
     final item = _pendingPrompts.removeAt(idx);
     item.ackTimer?.cancel();
     item.ackTimer = null;
+    _persistPendingPrompts();
     return item;
   }
 
@@ -228,6 +245,15 @@ extension _BridgeControllerInbound on BridgeController {
         ? Map<String, dynamic>.from(env['payload'] as Map)
         : <String, dynamic>{};
 
+    if (_handleSessionInbound(type, p, reqId)) return;
+    if (_handleChatInbound(type, p, reqId)) return;
+    if (_handleApprovalAndQuestionInbound(type, p, reqId)) return;
+    if (_handleWorkspaceAndChangesInbound(type, p, reqId)) return;
+    if (_handleOperationsInbound(type, p, reqId)) return;
+    _handlePeerAndDeviceInbound(type, p, reqId);
+  }
+
+  bool _handleSessionInbound(String type, Map<String, dynamic> p, String? reqId) {
     switch (type) {
       case 'server.hello':
       case 'host.snapshot':
@@ -349,13 +375,7 @@ extension _BridgeControllerInbound on BridgeController {
         }
         unawaited(_persistMachineSnapshot());
         _emitChange();
-        break;
-
-      case 'server.pong':
-        if (_lastPingSentMs > 0) {
-          latencyMs = DateTime.now().millisecondsSinceEpoch - _lastPingSentMs;
-        }
-        break;
+        return true;
 
       case 'sessions.list.result':
       case 'sessions.updated':
@@ -389,48 +409,7 @@ extension _BridgeControllerInbound on BridgeController {
           unawaited(_persistMachineSnapshot());
           _emitChange();
         }
-        break;
-
-      case 'workspaces.list.result':
-      case 'workspace.selected':
-        _applyWorkspacesPayload(p);
-        unawaited(_persistMachineSnapshot());
-        _emitChange();
-        break;
-
-      case 'workspace.upload_file.result':
-        if (reqId != null && _uploadWaiters.containsKey(reqId)) {
-          final waiter = _uploadWaiters.remove(reqId)!;
-          if (!waiter.isCompleted) waiter.complete(p);
-        }
-        break;
-
-      case 'session.image.result':
-        if (reqId != null && _imageWaiters.containsKey(reqId)) {
-          final waiter = _imageWaiters.remove(reqId)!;
-          if (!waiter.isCompleted) waiter.complete(p);
-        }
-        break;
-
-      case 'chat.stop.result':
-      case 'session.stopped':
-        _stopResetTimer?.cancel();
-        stoppingSession = false;
-        final stoppedId = (p['conversationId'] ?? '').toString();
-        if (stoppedId == '*') {
-          _liveStreams.clear();
-        } else if (stoppedId.isNotEmpty) {
-          _liveStreams.remove(stoppedId);
-        }
-        _markSessionStoppedLocally(stoppedId);
-        if (stoppedId.isNotEmpty && stoppedId != '*') {
-          pendingApprovals.removeWhere((a) => a.conversationId == stoppedId);
-        } else {
-          pendingApprovals = [];
-        }
-        unawaited(_persistMachineSnapshot());
-        _emitChange();
-        break;
+        return true;
 
       case 'session.detail.result':
         if (reqId != null && _subagentDetailReqIds.remove(reqId)) {
@@ -443,7 +422,7 @@ extension _BridgeControllerInbound on BridgeController {
                 .toList();
           }
           _emitChange();
-          break;
+          return true;
         }
         loadingOlderSteps = false;
         loadingSessionDetail = false;
@@ -500,7 +479,7 @@ extension _BridgeControllerInbound on BridgeController {
         } else {
           _emitChange();
         }
-        break;
+        return true;
 
       case 'session.steps_delta':
         final deltaConvId = p['conversationId']?.toString();
@@ -551,7 +530,7 @@ extension _BridgeControllerInbound on BridgeController {
         } else if (p['summary'] is Map) {
           _emitChange();
         }
-        break;
+        return true;
 
       case 'session.artifact.result':
         final art = p['artifact'];
@@ -560,248 +539,7 @@ extension _BridgeControllerInbound on BridgeController {
         } else {
           _resolveArtifactWaiter(null, null);
         }
-        break;
-
-      case 'chat.send.result':
-        final newId = p['conversationId']?.toString();
-        final flushedFromQueue = p['flushedFromQueue'] == true;
-        final matchedPrompt = flushedFromQueue ? null : _consumeMatchingPendingPrompt(reqId, newId);
-        if (p['ok'] == false) {
-          _updateOptimisticStepStatus(matchedPrompt?.optimisticSeq, 'FAILED');
-          lastError = (p['error'] ?? 'Не удалось доставить сообщение в Antigravity').toString();
-          _emitChange();
-          break;
-        }
-        if (p['delivery'] == 'queued') {
-          _updateOptimisticStepStatus(matchedPrompt?.optimisticSeq, 'QUEUED');
-          lastError = 'Окно Antigravity пробуждается — сообщение в очереди на доставку.';
-          _emitChange();
-        } else {
-          if (flushedFromQueue && (newId == null || newId == activeConversationId)) {
-            activeSteps = activeSteps
-                .map((s) => s.isOptimistic && s.status == 'QUEUED' ? s.copyWith(status: 'SENT') : s)
-                .toList();
-          } else {
-            _updateOptimisticStepStatus(matchedPrompt?.optimisticSeq, 'SENT');
-          }
-          final targetId = newId != null && newId.isNotEmpty ? newId : activeConversationId;
-          if (targetId != null && targetId.isNotEmpty) {
-            _stoppedSessionStepCounts.remove(targetId);
-            sessions = sessions
-                .map((s) => s.id == targetId ? s.copyWith(status: 'working') : s)
-                .toList();
-          }
-          if (lastError != null &&
-              (lastError!.contains('очеред') || lastError!.contains('WebSocket'))) {
-            lastError = null;
-          }
-          _emitChange();
-        }
-        if (newId != null && newId.isNotEmpty && activeConversationId == null) {
-          final carriedOptimistic = activeSteps.where((s) => s.isOptimistic).toList();
-          final carriedBaseline = Map<int, int>.from(_optimisticBaselineSeq);
-          openSession(newId);
-          if (carriedOptimistic.isNotEmpty) {
-            _optimisticBaselineSeq.addAll(carriedBaseline);
-            activeSteps = carriedOptimistic;
-            _emitChange();
-          }
-        }
-        break;
-
-      case 'approval.requested':
-        final req = ApprovalRequest.fromJson(p);
-        pendingApprovals.removeWhere((a) => a.id == req.id);
-        pendingApprovals.add(req);
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - _lastApprovalHapticMs >= 1500) {
-          _lastApprovalHapticMs = nowMs;
-          HapticFeedback.mediumImpact();
-        }
-        if (_appInBackground && notificationsEnabled) {
-          final body = req.commandLine.isNotEmpty ? req.commandLine : req.summary;
-          unawaited(
-            _invokeAndroidMethod<bool>('showNotification', {
-              'id': 74431,
-              'channel': 'approvals',
-              'title': 'Запрос разрешения: ${req.toolName}',
-              'body': body,
-              'conversationId': req.conversationId,
-            }),
-          );
-        }
-        _emitChange();
-        break;
-
-      case 'approval.resolved':
-        final rid = p['id']?.toString();
-        pendingApprovals.removeWhere((a) => a.id == rid);
-        _emitChange();
-        break;
-
-      case 'question.requested':
-        final pq = PendingQuestion.fromJson(p);
-        pendingQuestions.removeWhere((q) => q.id == pq.id);
-        pendingQuestions.add(pq);
-        final qNowMs = DateTime.now().millisecondsSinceEpoch;
-        if (qNowMs - _lastApprovalHapticMs >= 1500) {
-          _lastApprovalHapticMs = qNowMs;
-          HapticFeedback.mediumImpact();
-        }
-        if (_appInBackground && notificationsEnabled) {
-          final firstQ = pq.questions.isNotEmpty ? pq.questions.first.question : pq.summary;
-          unawaited(
-            _invokeAndroidMethod<bool>('showNotification', {
-              'id': 74433,
-              'channel': 'approvals',
-              'title': 'Агент задаёт вопрос',
-              'body': firstQ,
-              'conversationId': pq.conversationId,
-            }),
-          );
-        }
-        _emitChange();
-        break;
-
-      case 'question.resolved':
-        final qid = p['id']?.toString();
-        pendingQuestions.removeWhere((q) => q.id == qid);
-        _emitChange();
-        break;
-
-      case 'changes.updated':
-      case 'changes.list.result':
-      case 'changes.save_all.result':
-      case 'changes.revert.result':
-        if (p['files'] is List) {
-          pendingChanges = (p['files'] as List)
-              .whereType<Map>()
-              .map((e) => PendingFileChange.fromJson(Map<String, dynamic>.from(e)))
-              .toList();
-          if (pendingChangeDiffPath != null &&
-              !pendingChanges.any((f) => f.path == pendingChangeDiffPath)) {
-            pendingChangeDiffPath = null;
-            pendingChangeDiffContent = '';
-          }
-          _emitChange();
-        }
-        break;
-
-      case 'changes.diff.result':
-        final diffPath = (p['path'] ?? '').toString();
-        if (pendingChangeDiffPath == null || pendingChangeDiffPath == diffPath) {
-          pendingChangeDiffPath = diffPath;
-          pendingChangeDiffContent = (p['diff'] ?? '').toString();
-          _emitChange();
-        }
-        break;
-
-      case 'settings.updated':
-        var settingsChanged = false;
-        if (p['approvalMode'] != null) {
-          approvalMode = p['approvalMode'].toString();
-          settingsChanged = true;
-        }
-        if (p['defaultModel'] != null) {
-          selectedModel = p['defaultModel'].toString().trim();
-          settingsChanged = true;
-        }
-        if (settingsChanged) {
-          _emitChange();
-        }
-        break;
-
-      case 'models.list.result':
-        if (p['models'] is List) {
-          availableModels = (p['models'] as List)
-              .whereType<Map>()
-              .map((e) => ModelOption.fromJson(Map<String, dynamic>.from(e)))
-              .toList();
-        }
-        if (p['defaultModel'] != null) {
-          selectedModel = p['defaultModel'].toString().trim();
-        }
-        _emitChange();
-        break;
-
-      case 'workspace.status.result':
-        gitBranch = (p['branch'] ?? 'workspace').toString();
-        workspacePath = (p['workspace'] ?? '').toString();
-        if (activeWorkspace.isEmpty && workspacePath.isNotEmpty) {
-          activeWorkspace = workspacePath;
-        }
-        gitFiles = (p['files'] as List? ?? const [])
-            .whereType<Map>()
-            .map((e) => GitFileChange.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        _emitChange();
-        break;
-
-      case 'workspace.diff.result':
-        selectedDiffPath = (p['path'] ?? '').toString();
-        selectedDiffContent = (p['diff'] ?? '').toString();
-        _emitChange();
-        break;
-
-      case 'terminal.exec.result':
-        terminalBusy = false;
-        final cmd = (p['command'] ?? '').toString();
-        final out = (p['output'] ?? '').toString();
-        final code = p['exitCode'] ?? 0;
-        final dur = p['durationMs'] ?? 0;
-        final resultBlock = '\$ $cmd\n${out.isEmpty ? '(пусто)' : out}\n\n[exit $code • ${dur}ms]';
-        final pendingTag = '\$ $cmd\nВыполнение…';
-        String nextOutput;
-        if (terminalOutput.endsWith(pendingTag)) {
-          nextOutput =
-              '${terminalOutput.substring(0, terminalOutput.length - pendingTag.length)}$resultBlock';
-        } else if (terminalOutput == '# Удалённый терминал готов к работе' ||
-            terminalOutput == '# Вывод терминала очищен') {
-          nextOutput = resultBlock;
-        } else {
-          nextOutput = '$terminalOutput\n\n$resultBlock';
-        }
-        if (nextOutput.length > BridgeController._maxTerminalOutputChars) {
-          nextOutput = nextOutput.substring(
-            nextOutput.length - BridgeController._maxTerminalOutputChars,
-          );
-        }
-        terminalOutput = nextOutput;
-        _emitChange();
-        break;
-
-      case 'devices.list.result':
-      case 'devices.revoke.result':
-      case 'devices.updated':
-        if (p['currentDeviceId'] != null) {
-          final devId = p['currentDeviceId'].toString().trim();
-          if (devId.isNotEmpty) currentDeviceId = devId;
-        }
-        if (p['devices'] is List) {
-          pairedDevices = (p['devices'] as List)
-              .whereType<Map>()
-              .map((e) => PairedMobileDevice.fromJson(Map<String, dynamic>.from(e)))
-              .toList();
-        }
-        _emitChange();
-        break;
-
-      case 'peers.updated':
-      case 'peers.list.result':
-      case 'peers.pair.result':
-      case 'peers.remove.result':
-        if (p['peers'] is List) {
-          lanPeers = (p['peers'] as List)
-              .whereType<Map>()
-              .map((e) => LanPeerInfo.fromJson(Map<String, dynamic>.from(e)))
-              .toList();
-          if (newChatPeerId.isNotEmpty &&
-              !lanPeers.any((x) => x.peerId == newChatPeerId && x.isConnected)) {
-            newChatPeerId = '';
-          }
-          _emitChange();
-        }
-        break;
+        return true;
 
       case 'session.stream_chunk':
         final sConvId = (p['conversationId'] ?? '').toString().trim();
@@ -836,16 +574,7 @@ extension _BridgeControllerInbound on BridgeController {
             _emitChange();
           }
         }
-        break;
-
-      case 'workspace.search_files.result':
-        searchingMentions = false;
-        mentionSuggestions = (p['files'] as List? ?? const [])
-            .whereType<Map>()
-            .map((e) => WorkspaceFileEntry.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        _emitChange();
-        break;
+        return true;
 
       case 'session.set_approval_mode.result':
       case 'session.approval_mode.updated':
@@ -857,7 +586,21 @@ extension _BridgeControllerInbound on BridgeController {
           );
           _emitChange();
         }
-        break;
+        return true;
+
+      case 'session.handoff.result':
+        _resolveMapWaiter(_handoffWaiters, reqId, p);
+        if (p['ok'] == true) {
+          final targetId = (p['targetConversationId'] ?? '').toString().trim();
+          statusNotice = 'Чат переброшен на выбранный ПК.';
+          if (targetId.isNotEmpty) {
+            requestSessions();
+          }
+        } else {
+          lastError = (p['error'] ?? p['message'] ?? 'Не удалось перебросить чат.').toString();
+        }
+        _emitChange();
+        return true;
 
       case 'session.subagents.result':
         loadingSubagents = false;
@@ -869,7 +612,294 @@ extension _BridgeControllerInbound on BridgeController {
               .toList();
         }
         _emitChange();
-        break;
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+  bool _handleChatInbound(String type, Map<String, dynamic> p, String? reqId) {
+    switch (type) {
+      case 'chat.stop.result':
+      case 'session.stopped':
+        _stopResetTimer?.cancel();
+        stoppingSession = false;
+        final stoppedId = (p['conversationId'] ?? '').toString();
+        if (stoppedId == '*') {
+          _liveStreams.clear();
+        } else if (stoppedId.isNotEmpty) {
+          _liveStreams.remove(stoppedId);
+        }
+        _markSessionStoppedLocally(stoppedId);
+        if (stoppedId.isNotEmpty && stoppedId != '*') {
+          pendingApprovals.removeWhere((a) => a.conversationId == stoppedId);
+        } else {
+          pendingApprovals = [];
+        }
+        unawaited(_persistMachineSnapshot());
+        _emitChange();
+        return true;
+
+      case 'chat.send.result':
+        final newId = p['conversationId']?.toString();
+        final flushedFromQueue = p['flushedFromQueue'] == true;
+        final matchedPrompt = flushedFromQueue ? null : _consumeMatchingPendingPrompt(reqId, newId);
+        if (p['ok'] == false) {
+          if (matchedPrompt?.optimisticSeq != null) {
+            _updateOptimisticStepStatus(matchedPrompt!.optimisticSeq, 'FAILED');
+          }
+          lastError = (p['error'] ?? 'Не удалось доставить сообщение в Antigravity').toString();
+          _emitChange();
+          return true;
+        }
+        if (p['delivery'] == 'queued') {
+          if (matchedPrompt?.optimisticSeq != null) {
+            _updateOptimisticStepStatus(matchedPrompt!.optimisticSeq, 'QUEUED');
+          }
+          lastError = 'Окно Antigravity пробуждается — сообщение в очереди на доставку.';
+          _emitChange();
+        } else {
+          if (flushedFromQueue && (newId == null || newId == activeConversationId)) {
+            activeSteps = activeSteps
+                .map((s) => s.isOptimistic && s.status == 'QUEUED' ? s.copyWith(status: 'SENT') : s)
+                .toList();
+          } else if (matchedPrompt?.optimisticSeq != null) {
+            _updateOptimisticStepStatus(matchedPrompt!.optimisticSeq, 'SENT');
+          }
+          final targetId = newId != null && newId.isNotEmpty ? newId : activeConversationId;
+          if (targetId != null && targetId.isNotEmpty) {
+            _stoppedSessionStepCounts.remove(targetId);
+            sessions = sessions
+                .map((s) => s.id == targetId ? s.copyWith(status: 'working') : s)
+                .toList();
+          }
+          if (lastError != null &&
+              (lastError!.contains('очеред') || lastError!.contains('WebSocket'))) {
+            lastError = null;
+          }
+          _emitChange();
+        }
+        if (newId != null && newId.isNotEmpty && activeConversationId == null) {
+          final carriedOptimistic = activeSteps.where((s) => s.isOptimistic).toList();
+          final carriedBaseline = Map<int, int>.from(_optimisticBaselineSeq);
+          openSession(newId);
+          if (carriedOptimistic.isNotEmpty) {
+            _optimisticBaselineSeq.addAll(carriedBaseline);
+            activeSteps = carriedOptimistic;
+            _emitChange();
+          }
+        }
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+  bool _handleApprovalAndQuestionInbound(String type, Map<String, dynamic> p, String? reqId) {
+    switch (type) {
+      case 'approval.requested':
+        final req = ApprovalRequest.fromJson(p);
+        pendingApprovals.removeWhere((a) => a.id == req.id);
+        pendingApprovals.add(req);
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - _lastApprovalHapticMs >= 1500) {
+          _lastApprovalHapticMs = nowMs;
+          HapticFeedback.mediumImpact();
+        }
+        if (_appInBackground && notificationsEnabled) {
+          final body = req.commandLine.isNotEmpty ? req.commandLine : req.summary;
+          unawaited(
+            _invokeAndroidMethod<bool>('showNotification', {
+              'id': 74431,
+              'channel': 'approvals',
+              'title': 'Запрос разрешения: ${req.toolName}',
+              'body': body,
+              'conversationId': req.conversationId,
+            }),
+          );
+        }
+        _emitChange();
+        return true;
+
+      case 'approval.resolved':
+        final rid = p['id']?.toString();
+        pendingApprovals.removeWhere((a) => a.id == rid);
+        _emitChange();
+        return true;
+
+      case 'question.requested':
+        final pq = PendingQuestion.fromJson(p);
+        pendingQuestions.removeWhere((q) => q.id == pq.id);
+        pendingQuestions.add(pq);
+        final qNowMs = DateTime.now().millisecondsSinceEpoch;
+        if (qNowMs - _lastApprovalHapticMs >= 1500) {
+          _lastApprovalHapticMs = qNowMs;
+          HapticFeedback.mediumImpact();
+        }
+        if (_appInBackground && notificationsEnabled) {
+          final firstQ = pq.questions.isNotEmpty ? pq.questions.first.question : pq.summary;
+          unawaited(
+            _invokeAndroidMethod<bool>('showNotification', {
+              'id': 74433,
+              'channel': 'approvals',
+              'title': 'Агент задаёт вопрос',
+              'body': firstQ,
+              'conversationId': pq.conversationId,
+            }),
+          );
+        }
+        _emitChange();
+        return true;
+
+      case 'question.resolved':
+        final qid = p['id']?.toString();
+        pendingQuestions.removeWhere((q) => q.id == qid);
+        _emitChange();
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+  bool _handleWorkspaceAndChangesInbound(String type, Map<String, dynamic> p, String? reqId) {
+    switch (type) {
+      case 'workspaces.list.result':
+      case 'workspace.selected':
+        _applyWorkspacesPayload(p);
+        unawaited(_persistMachineSnapshot());
+        _emitChange();
+        return true;
+
+      case 'workspace.upload_file.result':
+        if (reqId != null && _uploadWaiters.containsKey(reqId)) {
+          final waiter = _uploadWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete(p);
+        }
+        return true;
+
+      case 'workspace.read_file.result':
+        _resolveMapWaiter(_fileReadWaiters, reqId, p);
+        return true;
+
+      case 'changes.updated':
+      case 'changes.list.result':
+      case 'changes.save_all.result':
+      case 'changes.revert.result':
+        if (p['files'] is List) {
+          pendingChanges = (p['files'] as List)
+              .whereType<Map>()
+              .map((e) => PendingFileChange.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+          if (pendingChangeDiffPath != null &&
+              !pendingChanges.any((f) => f.path == pendingChangeDiffPath)) {
+            pendingChangeDiffPath = null;
+            pendingChangeDiffContent = '';
+          }
+          _emitChange();
+        }
+        return true;
+
+      case 'changes.diff.result':
+        final diffPath = (p['path'] ?? '').toString();
+        if (pendingChangeDiffPath == null || pendingChangeDiffPath == diffPath) {
+          pendingChangeDiffPath = diffPath;
+          pendingChangeDiffContent = (p['diff'] ?? '').toString();
+          _emitChange();
+        }
+        return true;
+
+      case 'workspace.status.result':
+        gitBranch = (p['branch'] ?? 'workspace').toString();
+        workspacePath = (p['workspace'] ?? '').toString();
+        if (activeWorkspace.isEmpty && workspacePath.isNotEmpty) {
+          activeWorkspace = workspacePath;
+        }
+        gitFiles = (p['files'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => GitFileChange.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        _emitChange();
+        return true;
+
+      case 'workspace.diff.result':
+        selectedDiffPath = (p['path'] ?? '').toString();
+        selectedDiffContent = (p['diff'] ?? '').toString();
+        _emitChange();
+        return true;
+
+      case 'workspace.search_files.result':
+        searchingMentions = false;
+        mentionSuggestions = (p['files'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => WorkspaceFileEntry.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        _emitChange();
+        return true;
+
+      case 'terminal.exec.result':
+        terminalBusy = false;
+        final cmd = (p['command'] ?? '').toString();
+        final out = (p['output'] ?? '').toString();
+        final code = p['exitCode'] ?? 0;
+        final dur = p['durationMs'] ?? 0;
+        final resultBlock = '\$ $cmd\n${out.isEmpty ? '(пусто)' : out}\n\n[exit $code • ${dur}ms]';
+        final pendingTag = '\$ $cmd\nВыполнение…';
+        String nextOutput;
+        if (terminalOutput.endsWith(pendingTag)) {
+          nextOutput =
+              '${terminalOutput.substring(0, terminalOutput.length - pendingTag.length)}$resultBlock';
+        } else if (terminalOutput == '# Удалённый терминал готов к работе' ||
+            terminalOutput == '# Вывод терминала очищен') {
+          nextOutput = resultBlock;
+        } else {
+          nextOutput = '$terminalOutput\n\n$resultBlock';
+        }
+        if (nextOutput.length > BridgeController._maxTerminalOutputChars) {
+          nextOutput = nextOutput.substring(
+            nextOutput.length - BridgeController._maxTerminalOutputChars,
+          );
+        }
+        terminalOutput = nextOutput;
+        _emitChange();
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+  bool _handleOperationsInbound(String type, Map<String, dynamic> p, String? reqId) {
+    switch (type) {
+      case 'settings.updated':
+        var settingsChanged = false;
+        if (p['approvalMode'] != null) {
+          approvalMode = p['approvalMode'].toString();
+          settingsChanged = true;
+        }
+        if (p['defaultModel'] != null) {
+          selectedModel = p['defaultModel'].toString().trim();
+          settingsChanged = true;
+        }
+        if (settingsChanged) {
+          _emitChange();
+        }
+        return true;
+
+      case 'models.list.result':
+        if (p['models'] is List) {
+          availableModels = (p['models'] as List)
+              .whereType<Map>()
+              .map((e) => ModelOption.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        if (p['defaultModel'] != null) {
+          selectedModel = p['defaultModel'].toString().trim();
+        }
+        _emitChange();
+        return true;
 
       case 'queue.list.result':
       case 'queue.update.result':
@@ -882,7 +912,7 @@ extension _BridgeControllerInbound on BridgeController {
               .toList();
           _emitChange();
         }
-        break;
+        return true;
 
       case 'schedules.list.result':
       case 'schedules.create.result':
@@ -898,7 +928,7 @@ extension _BridgeControllerInbound on BridgeController {
               .toList();
         }
         _emitChange();
-        break;
+        return true;
 
       case 'host.telemetry.result':
         loadingTelemetry = false;
@@ -911,19 +941,97 @@ extension _BridgeControllerInbound on BridgeController {
           }
         }
         _emitChange();
-        break;
+        return true;
+
+      case 'host.metrics.result':
+        final rawMetrics = p['metrics'];
+        if (rawMetrics is Map) {
+          bridgeMetrics = BridgeMetricsInfo.fromJson(Map<String, dynamic>.from(rawMetrics));
+          _emitChange();
+        }
+        return true;
 
       case 'env.list.result':
         loadingEnvironment = false;
         agentEnvironment = AgentEnvironmentInfo.fromJson(p);
         _emitChange();
-        break;
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+  bool _handlePeerAndDeviceInbound(String type, Map<String, dynamic> p, String? reqId) {
+    switch (type) {
+      case 'server.pong':
+        if (_lastPingSentMs > 0) {
+          latencyMs = DateTime.now().millisecondsSinceEpoch - _lastPingSentMs;
+        }
+        return true;
+
+      case 'session.image.result':
+        if (reqId != null && _imageWaiters.containsKey(reqId)) {
+          final waiter = _imageWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete(p);
+        }
+        return true;
+
+      case 'devices.list.result':
+      case 'devices.revoke.result':
+      case 'devices.updated':
+        if (p['currentDeviceId'] != null) {
+          final devId = p['currentDeviceId'].toString().trim();
+          if (devId.isNotEmpty) currentDeviceId = devId;
+        }
+        if (p['devices'] is List) {
+          pairedDevices = (p['devices'] as List)
+              .whereType<Map>()
+              .map((e) => PairedMobileDevice.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        _emitChange();
+        return true;
+
+      case 'peers.updated':
+      case 'peers.list.result':
+      case 'peers.pair.result':
+      case 'peers.remove.result':
+        if (p['peers'] is List) {
+          lanPeers = (p['peers'] as List)
+              .whereType<Map>()
+              .map((e) => LanPeerInfo.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+          if (newChatPeerId.isNotEmpty &&
+              !lanPeers.any((x) => x.peerId == newChatPeerId && x.isConnected)) {
+            newChatPeerId = '';
+          }
+          _emitChange();
+        }
+        return true;
+
+      case 'peers.update.result':
+        _resolveMapWaiter(_peerUpdateWaiters, reqId, p);
+        if (p['peers'] is List) {
+          lanPeers = (p['peers'] as List)
+              .whereType<Map>()
+              .map((e) => LanPeerInfo.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
+        }
+        if (p['ok'] == true) {
+          statusNotice = (p['message'] ?? 'Мост пира обновлён.').toString();
+        } else {
+          lastError = (p['error'] ?? p['message'] ?? 'Не удалось обновить мост пира.').toString();
+        }
+        _emitChange();
+        return true;
 
       case 'error':
         terminalBusy = false;
         loadingOlderSteps = false;
         loadingSessionDetail = false;
         loadingSessions = false;
+        final errMsg = (p['message'] ?? 'Ошибка запроса').toString();
         if (reqId != null && _uploadWaiters.containsKey(reqId)) {
           final waiter = _uploadWaiters.remove(reqId)!;
           if (!waiter.isCompleted) waiter.complete(null);
@@ -932,13 +1040,30 @@ extension _BridgeControllerInbound on BridgeController {
           final waiter = _imageWaiters.remove(reqId)!;
           if (!waiter.isCompleted) waiter.complete(null);
         }
+        if (reqId != null && _peerUpdateWaiters.containsKey(reqId)) {
+          final waiter = _peerUpdateWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete({'ok': false, 'error': errMsg});
+        }
+        if (reqId != null && _handoffWaiters.containsKey(reqId)) {
+          final waiter = _handoffWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete({'ok': false, 'error': errMsg});
+        }
+        if (reqId != null && _fileReadWaiters.containsKey(reqId)) {
+          final waiter = _fileReadWaiters.remove(reqId)!;
+          if (!waiter.isCompleted) waiter.complete({'ok': false, 'error': errMsg});
+        }
         if (reqId != null && reqId.isNotEmpty && _pendingPrompts.any((x) => x.reqId == reqId)) {
           final failedPrompt = _consumeMatchingPendingPrompt(reqId, null);
-          _updateOptimisticStepStatus(failedPrompt?.optimisticSeq, 'FAILED');
+          if (failedPrompt?.optimisticSeq != null) {
+            _updateOptimisticStepStatus(failedPrompt!.optimisticSeq, 'FAILED');
+          }
         }
-        lastError = (p['message'] ?? 'Ошибка запроса').toString();
+        lastError = errMsg;
         _emitChange();
-        break;
+        return true;
+
+      default:
+        return false;
     }
   }
 }

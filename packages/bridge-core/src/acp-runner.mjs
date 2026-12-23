@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { terminateChildProcess } from './internal-helpers.mjs';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
 const MAX_ACP_LINE_BYTES = 16 * 1024 * 1024;
@@ -389,29 +390,7 @@ export class AcpSessionRunner {
     try {
       worker.proc.stdin?.end();
     } catch {}
-    let killTimer = null;
-    const clearKillTimer = () => {
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-    };
-    if (worker.proc.exitCode === null && worker.proc.signalCode === null && !worker.proc.killed) {
-      worker.proc.once?.('exit', clearKillTimer);
-      worker.proc.once?.('close', clearKillTimer);
-      killTimer = setTimeout(() => {
-        killTimer = null;
-        try {
-          worker.proc.kill('SIGKILL');
-        } catch {}
-      }, 1500);
-      killTimer.unref?.();
-    }
-    try {
-      worker.proc.kill('SIGTERM');
-    } catch {
-      clearKillTimer();
-    }
+    terminateChildProcess(worker.proc, { graceMs: 1500, processGroup: false });
   }
 
   _enqueuePromptTurn(worker, sessionId, promptText) {

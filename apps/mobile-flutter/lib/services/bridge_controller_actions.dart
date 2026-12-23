@@ -110,6 +110,7 @@ extension BridgeControllerActions on BridgeController {
     if (lastError != null && lastError!.contains('очеред')) {
       lastError = null;
     }
+    _persistPendingPrompts();
     unawaited(_persistMachineSnapshot());
     _emitChange();
     sendRpc('chat.stop', {'conversationId': convId});
@@ -174,7 +175,7 @@ extension BridgeControllerActions on BridgeController {
     }
     final isImg =
         mimeType.toLowerCase().startsWith('image/') ||
-        BridgeController._imageExtRe.hasMatch(fileName);
+        imageFileNameRe.hasMatch(fileName);
     final attId = 'att_${DateTime.now().microsecondsSinceEpoch}_${++_outboundSeq}';
     final placeholder = PendingAttachment(
       id: attId,
@@ -352,8 +353,11 @@ extension BridgeControllerActions on BridgeController {
         prompt: composed,
         workspace: targetWs,
         optimisticSeq: nextOptimisticSeq,
+        machineId: activeMachine?.machineId ?? '',
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
       );
       _pendingPrompts.add(pending);
+      _persistPendingPrompts();
       _emitChange();
       _dispatchOrQueuePrompt(pending);
     } else {
@@ -380,8 +384,11 @@ extension BridgeControllerActions on BridgeController {
         model: selectedModel,
         turbo: newChatTurbo,
         peerId: newChatPeerId,
+        machineId: activeMachine?.machineId ?? '',
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
       );
       _pendingPrompts.add(pending);
+      _persistPendingPrompts();
       _emitChange();
       _dispatchOrQueuePrompt(pending);
     }
@@ -546,6 +553,7 @@ extension BridgeControllerActions on BridgeController {
     final idx = _pendingPrompts.indexWhere((p) => p.reqId == reqId);
     if (idx == -1) return;
     final prev = _pendingPrompts[idx];
+    prev.ackTimer?.cancel();
     final seq = prev.optimisticSeq;
     final updated = PendingOutboundPrompt(
       reqId: prev.reqId,
@@ -554,12 +562,16 @@ extension BridgeControllerActions on BridgeController {
       workspace: prev.workspace,
       model: prev.model,
       turbo: prev.turbo,
+      peerId: prev.peerId,
       optimisticSeq: seq,
+      machineId: prev.machineId,
+      createdAtMs: prev.createdAtMs,
     )..sentOnCurrentSocket = prev.sentOnCurrentSocket;
     _pendingPrompts[idx] = updated;
     activeSteps = activeSteps
         .map((s) => (s.isOptimistic && s.seq == seq) ? s.copyWith(content: clean) : s)
         .toList();
+    _persistPendingPrompts();
     _emitChange();
   }
 
@@ -571,6 +583,7 @@ extension BridgeControllerActions on BridgeController {
     activeSteps = activeSteps
         .where((s) => !(s.isOptimistic && s.seq == removed.optimisticSeq))
         .toList();
+    _persistPendingPrompts();
     _emitChange();
   }
 
@@ -650,6 +663,13 @@ extension BridgeControllerActions on BridgeController {
     loadingTelemetry = true;
     _emitChange();
     sendRpc('host.telemetry', const {});
+  }
+
+  void requestBridgeMetrics({String? peerId}) {
+    final cleanPeer = peerId?.trim() ?? '';
+    sendRpc('host.metrics', {
+      if (cleanPeer.isNotEmpty) 'peerId': cleanPeer,
+    });
   }
 
   void refreshAgentEnvironment() {
@@ -857,14 +877,53 @@ extension BridgeControllerActions on BridgeController {
     return _cache.loadArtifactMarkdown(conv, fileName);
   }
 
+  String _buildImageCacheKey(
+    String cleanPath,
+    String convId, {
+    bool thumb = false,
+    int? safeWidth,
+  }) {
+    final machineKey = activeMachine?.machineId ?? 'local';
+    return '$machineKey|$convId|$cleanPath|${thumb ? 't$safeWidth' : 'full'}';
+  }
+
+  Uint8List? getCachedImageBytesSync(
+    String rawPath, {
+    String? conversationId,
+    bool thumb = false,
+    int? maxWidth,
+  }) {
+    final cleanPath = rawPath.trim();
+    if (cleanPath.isEmpty) return null;
+    final convId = (conversationId ?? activeConversationId ?? '').trim();
+    final int? safeWidth = thumb ? (maxWidth ?? 480).clamp(64, 1024) : null;
+    final cacheKey = _buildImageCacheKey(
+      cleanPath,
+      convId,
+      thumb: thumb,
+      safeWidth: safeWidth,
+    );
+    return _imageMemoryCache[cacheKey];
+  }
+
   /// Fetches remote image bytes via fast LAN HTTP GET when on LAN, and falls back
   /// seamlessly to chunked WebSocket RPC (`session.image`) over Cloudflare Edge.
-  Future<Uint8List?> fetchImageBytes(String rawPath, {String? conversationId}) {
+  Future<Uint8List?> fetchImageBytes(
+    String rawPath, {
+    String? conversationId,
+    bool thumb = false,
+    int? maxWidth,
+  }) {
     final cleanPath = rawPath.trim();
     if (cleanPath.isEmpty) return Future.value(null);
     final convId = (conversationId ?? activeConversationId ?? '').trim();
-    final machineKey = activeMachine?.machineId ?? 'default';
-    final cacheKey = '$machineKey|$convId|$cleanPath';
+    final int? safeWidth = thumb ? (maxWidth ?? 480).clamp(64, 1024) : null;
+    final cacheKey = _buildImageCacheKey(
+      cleanPath,
+      convId,
+      thumb: thumb,
+      safeWidth: safeWidth,
+    );
 
     final cached = _imageMemoryCache[cacheKey];
     if (cached != null) {
@@ -877,7 +936,13 @@ extension BridgeControllerActions on BridgeController {
     final existing = _imageInFlight[cacheKey];
     if (existing != null) return existing;
 
-    final future = _fetchImageBytesImpl(cleanPath, convId, cacheKey);
+    final future = _fetchImageBytesImpl(
+      cleanPath,
+      convId,
+      cacheKey,
+      thumb: thumb,
+      safeWidth: safeWidth,
+    );
     _imageInFlight[cacheKey] = future;
     future.whenComplete(() {
       if (identical(_imageInFlight[cacheKey], future)) {
@@ -890,8 +955,10 @@ extension BridgeControllerActions on BridgeController {
   Future<Uint8List?> _fetchImageBytesImpl(
     String cleanPath,
     String convId,
-    String cacheKey,
-  ) async {
+    String cacheKey, {
+    required bool thumb,
+    int? safeWidth,
+  }) async {
     Uint8List? bytes;
 
     // 1. Fast binary HTTP path when connected via LAN
@@ -906,6 +973,8 @@ extension BridgeControllerActions on BridgeController {
           queryParameters: {
             'path': cleanPath,
             if (convId.isNotEmpty) 'conversationId': convId,
+            if (thumb && safeWidth != null) 'thumb': '1',
+            if (thumb && safeWidth != null) 'w': '$safeWidth',
           },
         );
         final res = await _httpClient
@@ -933,6 +1002,8 @@ extension BridgeControllerActions on BridgeController {
             'path': cleanPath,
             if (convId.isNotEmpty) 'conversationId': convId,
             'chunkIndex': chunkIndex,
+            if (thumb && safeWidth != null) 'thumb': true,
+            if (thumb && safeWidth != null) 'maxWidth': safeWidth,
           }, reqId: reqId);
           final chunkRes = await completer.future.timeout(
             const Duration(seconds: 15),
@@ -981,7 +1052,119 @@ extension BridgeControllerActions on BridgeController {
     }
   }
 
+  void requestSessions() => sendRpc('sessions.list', const {});
+
   void requestDevicesList() => sendRpc('devices.list', const {});
+
+  Future<Map<String, dynamic>?> _sendRpcWithWaiter(
+    String type,
+    Map<String, dynamic> payload,
+    Map<String, Completer<Map<String, dynamic>?>> waiters, {
+    required String prefix,
+    required Duration timeout,
+  }) {
+    if (_socket == null || phase != ConnectionPhase.connected) {
+      return Future.value(null);
+    }
+    final reqId = '${prefix}_${DateTime.now().microsecondsSinceEpoch}_${++_outboundSeq}';
+    final completer = Completer<Map<String, dynamic>?>();
+    waiters[reqId] = completer;
+    sendRpc(type, payload, reqId: reqId);
+    return completer.future.timeout(
+      timeout,
+      onTimeout: () {
+        waiters.remove(reqId);
+        return null;
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>?> readWorkspaceFile(
+    String path, {
+    int startLine = 1,
+    int endLine = 0,
+    String? workspace,
+    String? conversationId,
+    String? peerId,
+  }) {
+    final cleanPath = path.trim();
+    if (cleanPath.isEmpty) return Future.value(null);
+    var effPeerId = (peerId ?? '').trim();
+    if (effPeerId.isEmpty) {
+      final conv = (conversationId ?? '').trim();
+      if (conv.startsWith('peer:')) {
+        final rest = conv.substring(5);
+        final sep = rest.indexOf(':');
+        if (sep > 0) {
+          effPeerId = rest.substring(0, sep).trim();
+        }
+      }
+    }
+    final cleanWs = (workspace ?? '').trim();
+    return _sendRpcWithWaiter(
+      'workspace.read_file',
+      {
+        'path': cleanPath,
+        'startLine': startLine < 1 ? 1 : startLine,
+        if (endLine > 0) 'endLine': endLine,
+        if (cleanWs.isNotEmpty) 'workspace': cleanWs,
+        if (effPeerId.isNotEmpty) 'peerId': effPeerId,
+      },
+      _fileReadWaiters,
+      prefix: 'fread',
+      timeout: const Duration(seconds: 20),
+    );
+  }
+
+  Future<Map<String, dynamic>?> triggerPeerUpdate(String peerId) {
+    final cleanPeerId = peerId.trim();
+    if (cleanPeerId.isEmpty) return Future.value(null);
+    return _sendRpcWithWaiter(
+      'peers.update',
+      {'peerId': cleanPeerId},
+      _peerUpdateWaiters,
+      prefix: 'pupd',
+      timeout: const Duration(seconds: 140),
+    );
+  }
+
+  Future<Map<String, dynamic>?> handoffSession({
+    required String sourceConversationId,
+    String targetPeerId = '',
+    String targetWorkspace = '',
+    bool includeSummary = true,
+    List<String> artifactFileNames = const [],
+    bool includeGitPatch = false,
+    List<String> imagePaths = const [],
+    String extraPrompt = '',
+    String model = '',
+    bool turbo = true,
+  }) {
+    final cleanSource = sourceConversationId.trim();
+    if (cleanSource.isEmpty) return Future.value(null);
+    final cleanPeer = targetPeerId.trim();
+    final cleanWs = targetWorkspace.trim();
+    final cleanExtra = extraPrompt.trim();
+    final cleanModel = model.trim();
+    return _sendRpcWithWaiter(
+      'session.handoff',
+      {
+        'sourceConversationId': cleanSource,
+        if (cleanPeer.isNotEmpty) 'targetPeerId': cleanPeer,
+        if (cleanWs.isNotEmpty) 'targetWorkspace': cleanWs,
+        'includeSummary': includeSummary,
+        if (artifactFileNames.isNotEmpty) 'artifactFileNames': artifactFileNames,
+        'includeGitPatch': includeGitPatch,
+        if (imagePaths.isNotEmpty) 'imagePaths': imagePaths,
+        if (cleanExtra.isNotEmpty) 'extraPrompt': cleanExtra,
+        if (cleanModel.isNotEmpty) 'model': cleanModel,
+        'turbo': turbo,
+      },
+      _handoffWaiters,
+      prefix: 'hoff',
+      timeout: const Duration(seconds: 35),
+    );
+  }
 
   void setNewChatPeerId(String peerId) {
     final clean = peerId.trim();

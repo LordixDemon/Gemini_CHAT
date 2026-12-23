@@ -71,7 +71,10 @@
               <option value="">Модель: Авто</option>
             </select>
             <button id="turboToggleBtn" type="button" class="chip-btn chip-live" title="Автоподтверждение для нового чата">⚡ Турбо</button>
-            <span id="tokenBadge" class="mono-tag hidden">0k tok</span>
+            <button id="tokenBadge" type="button" class="mono-tag ctx-badge hidden" title="Контекст сессии">
+              <span id="tokenBadgeText">0 / 1M · 0%</span>
+              <span class="ctx-bar"><span id="contextBarFill" class="ctx-bar-fill"></span></span>
+            </button>
             <button id="stopAgentBtn" type="button" class="btn-danger sm hidden">■ Стоп</button>
           </div>
         </div>
@@ -182,6 +185,24 @@
         </div>
       </div>
     </aside>
+
+    <!-- Context Window Modal -->
+    <div id="contextModal" class="modal-backdrop hidden">
+      <div class="modal-sheet context-modal-sheet">
+        <div class="modal-head">
+          <strong>Контекст сессии</strong>
+          <button id="contextCloseBtn" type="button" class="btn-ghost sm">Закрыть</button>
+        </div>
+        <div class="modal-body context-modal-body">
+          <div id="contextStats"></div>
+          <div id="contextWarnBox" class="context-warn-banner hidden"></div>
+          <div class="context-actions">
+            <button id="ctxCompactBtn" type="button" class="btn-ghost">Сжать (/compact)</button>
+            <button id="ctxHandoffBtn" type="button" class="btn-primary">Продолжить в новом чате с саммари</button>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- Artifact / Lightbox Overlays -->
     <div id="artifactModal" class="modal-backdrop hidden">

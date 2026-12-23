@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import '../utils/media_and_formatters.dart';
 
 typedef SlashCommandDef = ({String cmd, String desc});
 
@@ -48,12 +49,6 @@ class ChatComposer extends StatelessWidget {
     required this.onStop,
   });
 
-  static String _formatBytes(int bytes) {
-    if (bytes < 1024) return '$bytes Б';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} КБ';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} МБ';
-  }
-
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -78,7 +73,7 @@ class ChatComposer extends StatelessWidget {
             _PendingAttachmentsBar(
               attachments: controller.pendingAttachments,
               onRemove: controller.removeAttachment,
-              formatBytes: _formatBytes,
+              formatBytes: (bytes) => formatBytesLabel(bytes, kbFractionDigits: 1),
             ),
           Container(
             padding: const EdgeInsets.fromLTRB(5, 5, 5, 5),

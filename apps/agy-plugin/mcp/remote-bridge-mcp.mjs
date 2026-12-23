@@ -285,6 +285,192 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'remote_read_file',
+    description:
+      'Read a text file (with line windowing and sensitive-file protection) on a specified LAN peer machine or explicitly "local".',
+    inputSchema: {
+      type: 'object',
+      required: ['peer', 'path'],
+      properties: {
+        peer: {
+          type: 'string',
+          description: 'Target LAN machine name or peerId (or "local" for this machine).',
+        },
+        peerId: {
+          type: 'string',
+          description: 'Optional alias for target LAN peerId.',
+        },
+        path: {
+          type: 'string',
+          description: 'File path relative to workspace or absolute path inside an authorized workspace.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Optional workspace path override on the target machine.',
+        },
+        startLine: {
+          type: 'number',
+          description: '1-based start line (default 1).',
+        },
+        endLine: {
+          type: 'number',
+          description: '1-based end line inclusive (0 or omitted for default window of 400 lines, max 1000).',
+        },
+      },
+    },
+  },
+  {
+    name: 'remote_search_files',
+    description:
+      'Search files and directories inside a workspace on a specified LAN peer machine or explicitly "local".',
+    inputSchema: {
+      type: 'object',
+      required: ['peer', 'query'],
+      properties: {
+        peer: {
+          type: 'string',
+          description: 'Target LAN machine name or peerId (or "local" for this machine).',
+        },
+        peerId: {
+          type: 'string',
+          description: 'Optional alias for target LAN peerId.',
+        },
+        query: {
+          type: 'string',
+          description: 'Substring search query for file or directory names.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Optional workspace path override on the target machine.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum results to return (default 25, max 50).',
+        },
+      },
+    },
+  },
+  {
+    name: 'remote_git_status_diff',
+    description:
+      'Inspect Git status, a single file diff, or the full workspace unified Git diff patch on a specified LAN peer machine or explicitly "local".',
+    inputSchema: {
+      type: 'object',
+      required: ['peer', 'mode'],
+      properties: {
+        peer: {
+          type: 'string',
+          description: 'Target LAN machine name or peerId (or "local" for this machine).',
+        },
+        peerId: {
+          type: 'string',
+          description: 'Optional alias for target LAN peerId.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['status', 'diff', 'patch'],
+          description: '"status" for branch/file list, "diff" for a single file diff, "patch" for full git diff HEAD patch.',
+        },
+        filePath: {
+          type: 'string',
+          description: 'Relative file path when mode is "diff".',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Optional workspace path override on the target machine.',
+        },
+      },
+    },
+  },
+  {
+    name: 'remote_exec',
+    description:
+      'Execute a shell command with bounded timeout on a specified LAN peer machine or explicitly "local".',
+    inputSchema: {
+      type: 'object',
+      required: ['peer', 'command'],
+      properties: {
+        peer: {
+          type: 'string',
+          description: 'Target LAN machine name or peerId (or "local" for this machine).',
+        },
+        peerId: {
+          type: 'string',
+          description: 'Optional alias for target LAN peerId.',
+        },
+        command: {
+          type: 'string',
+          description: 'Shell command to execute.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Optional workspace path override on the target machine.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: 'Command timeout in milliseconds (1000..60000, default 25000).',
+        },
+      },
+    },
+  },
+  {
+    name: 'remote_handoff_session',
+    description:
+      'Hand off a session context (summary brief, optional Markdown artifacts, Git patch, and images) to a new Turbo chat on another LAN machine or locally.',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceConversationId'],
+      properties: {
+        sourceConversationId: {
+          type: 'string',
+          description: 'Source conversation ID (local UUID or federated `peer:<peerId>:<uuid>`).',
+        },
+        targetPeer: {
+          type: 'string',
+          description: 'Optional target LAN machine name or peerId (omit or "local" for this machine).',
+        },
+        targetPeerId: {
+          type: 'string',
+          description: 'Optional alias for target LAN peerId.',
+        },
+        targetWorkspace: {
+          type: 'string',
+          description: 'Optional workspace path on the target machine.',
+        },
+        includeSummary: {
+          type: 'boolean',
+          description: 'Include structured transcript handoff summary (default true).',
+        },
+        artifactFileNames: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of Markdown artifact file names to transfer (max 10).',
+        },
+        includeGitPatch: {
+          type: 'boolean',
+          description: 'Attach full workspace git diff as handoff_changes.patch (default false).',
+        },
+        imagePaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of image paths to transfer (max 5).',
+        },
+        extraPrompt: {
+          type: 'string',
+          description: 'Optional follow-up instruction appended to the handoff prompt.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional model ID for the target chat.',
+        },
+        turbo: {
+          type: 'boolean',
+          description: 'Start the target chat in Turbo auto-approve mode (default true).',
+        },
+      },
+    },
+  },
 ];
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$/i;
@@ -299,6 +485,31 @@ function textResult(data, isError = false) {
       },
     ],
   };
+}
+
+/**
+ * Fail-closed LAN peer resolver: matches exact `peerId` or case-insensitive `machineName`.
+ * Never falls back silently to local host when a non-empty unknown peer is supplied.
+ */
+export async function resolvePeerTarget(client, peerOrPeerId) {
+  const raw = String(peerOrPeerId ?? '').trim();
+  if (!raw || raw.toLowerCase() === 'local') {
+    return { ok: true, peerId: '' };
+  }
+  let peers = [];
+  if (typeof client?.listPeers === 'function') {
+    const res = await client.listPeers();
+    peers = Array.isArray(res?.peers) ? res.peers : Array.isArray(res) ? res : [];
+  } else {
+    const res = await client.callRpc('peers.list', {});
+    peers = Array.isArray(res?.payload?.peers) ? res.payload.peers : [];
+  }
+  const exact = peers.find((p) => String(p?.peerId || '') === raw);
+  if (exact) return { ok: true, peerId: exact.peerId, peer: exact };
+  const lower = raw.toLowerCase();
+  const byName = peers.find((p) => String(p?.machineName || '').trim().toLowerCase() === lower);
+  if (byName) return { ok: true, peerId: byName.peerId, peer: byName };
+  return { ok: false, error: `Unknown LAN peer "${raw}"` };
 }
 
 /**
@@ -529,6 +740,135 @@ export function createMcpServerHandler(getClient) {
           return textResult({ error: `Unknown action: ${args.action}` }, true);
         }
         return textResult(res.payload || res, !res.ok);
+      }
+
+      case 'remote_read_file': {
+        const rawPeer = String(args.peer ?? args.peerId ?? '').trim();
+        if (!rawPeer) {
+          return textResult(
+            { ok: false, error: 'Target "peer" (machine name, peerId, or "local") is required' },
+            true,
+          );
+        }
+        const resolved = await resolvePeerTarget(client, rawPeer);
+        if (!resolved.ok) return textResult({ ok: false, error: resolved.error }, true);
+        const res = await client.callRpc(
+          'workspace.read_file',
+          {
+            ...(resolved.peerId ? { peerId: resolved.peerId } : {}),
+            path: args.path || '',
+            ...(args.workspace ? { workspace: args.workspace } : {}),
+            ...(args.startLine !== undefined ? { startLine: args.startLine } : {}),
+            ...(args.endLine !== undefined ? { endLine: args.endLine } : {}),
+          },
+          'Antigravity MCP Agent',
+        );
+        return textResult(res.payload || res, !res.ok || res.payload?.ok === false);
+      }
+
+      case 'remote_search_files': {
+        const rawPeer = String(args.peer ?? args.peerId ?? '').trim();
+        if (!rawPeer) {
+          return textResult(
+            { ok: false, error: 'Target "peer" (machine name, peerId, or "local") is required' },
+            true,
+          );
+        }
+        const resolved = await resolvePeerTarget(client, rawPeer);
+        if (!resolved.ok) return textResult({ ok: false, error: resolved.error }, true);
+        const res = await client.callRpc(
+          'workspace.search_files',
+          {
+            ...(resolved.peerId ? { peerId: resolved.peerId } : {}),
+            query: args.query || '',
+            ...(args.workspace ? { workspace: args.workspace } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+          'Antigravity MCP Agent',
+        );
+        return textResult(res.payload || res, !res.ok);
+      }
+
+      case 'remote_git_status_diff': {
+        const rawPeer = String(args.peer ?? args.peerId ?? '').trim();
+        if (!rawPeer) {
+          return textResult(
+            { ok: false, error: 'Target "peer" (machine name, peerId, or "local") is required' },
+            true,
+          );
+        }
+        const resolved = await resolvePeerTarget(client, rawPeer);
+        if (!resolved.ok) return textResult({ ok: false, error: resolved.error }, true);
+        const target = {
+          ...(resolved.peerId ? { peerId: resolved.peerId } : {}),
+          ...(args.workspace ? { workspace: args.workspace } : {}),
+        };
+        const mode = String(args.mode || '').trim();
+        let res;
+        if (mode === 'status') {
+          res = await client.callRpc('workspace.status', target, 'Antigravity MCP Agent');
+        } else if (mode === 'diff') {
+          res = await client.callRpc(
+            'workspace.diff',
+            { ...target, path: args.filePath || '' },
+            'Antigravity MCP Agent',
+          );
+        } else if (mode === 'patch') {
+          res = await client.callRpc('workspace.patch', target, 'Antigravity MCP Agent');
+        } else {
+          return textResult({ ok: false, error: `Unknown mode: ${mode}` }, true);
+        }
+        return textResult(res.payload || res, !res.ok || res.payload?.ok === false);
+      }
+
+      case 'remote_exec': {
+        const rawPeer = String(args.peer ?? args.peerId ?? '').trim();
+        if (!rawPeer) {
+          return textResult(
+            { ok: false, error: 'Target "peer" (machine name, peerId, or "local") is required' },
+            true,
+          );
+        }
+        const resolved = await resolvePeerTarget(client, rawPeer);
+        if (!resolved.ok) return textResult({ ok: false, error: resolved.error }, true);
+        const res = await client.callRpc(
+          'terminal.exec',
+          {
+            ...(resolved.peerId ? { peerId: resolved.peerId } : {}),
+            command: args.command || '',
+            ...(args.workspace ? { workspace: args.workspace } : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          },
+          'Antigravity MCP Agent',
+        );
+        return textResult(res.payload || res, !res.ok);
+      }
+
+      case 'remote_handoff_session': {
+        const rawTarget = String(args.targetPeer ?? args.targetPeerId ?? '').trim();
+        let targetPeerId = '';
+        if (rawTarget) {
+          const resolved = await resolvePeerTarget(client, rawTarget);
+          if (!resolved.ok) return textResult({ ok: false, error: resolved.error }, true);
+          targetPeerId = resolved.peerId;
+        }
+        const res = await client.callRpc(
+          'session.handoff',
+          {
+            sourceConversationId: args.sourceConversationId || '',
+            targetPeerId,
+            ...(args.targetWorkspace ? { targetWorkspace: args.targetWorkspace } : {}),
+            ...(args.includeSummary !== undefined ? { includeSummary: Boolean(args.includeSummary) } : {}),
+            ...(Array.isArray(args.artifactFileNames) ? { artifactFileNames: args.artifactFileNames } : {}),
+            ...(args.includeGitPatch !== undefined ? { includeGitPatch: Boolean(args.includeGitPatch) } : {}),
+            ...(Array.isArray(args.imagePaths) ? { imagePaths: args.imagePaths } : {}),
+            ...(args.extraPrompt ? { extraPrompt: args.extraPrompt } : {}),
+            ...(args.model ? { model: args.model } : {}),
+            turbo: args.turbo !== false,
+          },
+          'Antigravity MCP Agent',
+        );
+        return textResult(res.payload || res, !res.ok || res.payload?.ok === false);
       }
 
       default:

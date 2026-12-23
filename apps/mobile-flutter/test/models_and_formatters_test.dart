@@ -1,6 +1,7 @@
 import 'package:antigravity_remote/models/remote_models.dart';
 import 'package:antigravity_remote/services/rpc_transport.dart';
 import 'package:antigravity_remote/theme/telemetry_theme.dart';
+import 'package:antigravity_remote/utils/media_and_formatters.dart';
 import 'package:antigravity_remote/widgets/chat_step_cards.dart';
 import 'package:antigravity_remote/widgets/pending_changes_sheet.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -359,6 +360,85 @@ void main() {
       expect(timeline[1].isPureToolGroup, isTrue);
       expect(timeline[1].steps.length, 2);
       expect(timeline[2].isPureToolGroup, isFalse);
+    });
+  });
+
+  group('media_and_formatters & TelemetryFormatters proxies', () {
+    test('imageFileNameRe vs imagePathExtRe cover all 9 extensions, case-insensitivity, and query/hash suffixes', () {
+      const extensions = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif', 'svg'];
+      for (final ext in extensions) {
+        final lower = '/tmp/shot.$ext';
+        final upper = '/tmp/SHOT.${ext.toUpperCase()}';
+        expect(imageFileNameRe.hasMatch(lower), isTrue, reason: lower);
+        expect(imageFileNameRe.hasMatch(upper), isTrue, reason: upper);
+        expect(imagePathExtRe.hasMatch(lower), isTrue, reason: lower);
+        expect(imagePathExtRe.hasMatch(upper), isTrue, reason: upper);
+
+        final withQuery = 'https://example.com/a.$ext?v=1&raw=true';
+        final withHash = '/tmp/a.$ext#icon';
+        expect(imageFileNameRe.hasMatch(withQuery), isFalse, reason: withQuery);
+        expect(imageFileNameRe.hasMatch(withHash), isFalse, reason: withHash);
+        expect(imagePathExtRe.hasMatch(withQuery), isTrue, reason: withQuery);
+        expect(imagePathExtRe.hasMatch(withHash), isTrue, reason: withHash);
+      }
+
+      for (final nonImg in ['', 'png', '/tmp/doc.pdf', '/tmp/notes.md', '/tmp/a.png.bak', '/tmp/a.svgz']) {
+        expect(imageFileNameRe.hasMatch(nonImg), isFalse, reason: nonImg);
+        expect(imagePathExtRe.hasMatch(nonImg), isFalse, reason: nonImg);
+      }
+    });
+
+    test('isImagePath respects allowHttp and strips markdown wrappers/titles', () {
+      expect(isImagePath('https://example.com/a.png?v=1'), isTrue);
+      expect(isImagePath('https://example.com/a.png?v=1', allowHttp: true), isTrue);
+      expect(isImagePath('https://example.com/a.png?v=1', allowHttp: false), isFalse);
+      expect(isImagePath('HTTP://example.com/a.SVG#layer', allowHttp: true), isTrue);
+      expect(isImagePath('HTTP://example.com/a.SVG#layer', allowHttp: false), isFalse);
+
+      expect(isImagePath('<file:///tmp/x.jpg>', allowHttp: true), isTrue);
+      expect(isImagePath('<file:///tmp/x.jpg>', allowHttp: false), isTrue);
+      expect(isImagePath('/tmp/shot.webp "cap"', allowHttp: true), isTrue);
+      expect(isImagePath('/tmp/shot.webp "cap"', allowHttp: false), isTrue);
+      expect(isImagePath('</tmp/icon.HEIC?s=2 "hi">', allowHttp: false), isTrue);
+
+      expect(isImagePath(''), isFalse);
+      expect(isImagePath('   '), isFalse);
+      expect(isImagePath('<>'), isFalse);
+      expect(isImagePath('/tmp/report.txt'), isFalse);
+      expect(isImagePath('https://example.com/index.html'), isFalse);
+
+      expect(TelemetryFormatters.isImagePath('https://example.com/a.png?v=1'), isTrue);
+      expect(TelemetryFormatters.isImagePath('https://example.com/a.png?v=1', allowHttp: false), isFalse);
+      expect(TelemetryFormatters.isImagePath('<file:///tmp/x.jpg>', allowHttp: false), isTrue);
+      expect(TelemetryFormatters.isImagePath('/tmp/shot.webp "cap"', allowHttp: false), isTrue);
+    });
+
+    test('formatBytesLabel and TelemetryFormatters.formatBytes cover Б, КБ, МБ, and ГБ boundaries', () {
+      const kb = 1024;
+      const mb = 1024 * 1024;
+      const gb = 1024 * 1024 * 1024;
+
+      expect(formatBytesLabel(0), '0 Б');
+      expect(formatBytesLabel(kb - 1), '1023 Б');
+      expect(formatBytesLabel(kb, kbFractionDigits: 1), '1.0 КБ');
+      expect(formatBytesLabel(kb, kbFractionDigits: 0), '1 КБ');
+      expect(formatBytesLabel(1536, kbFractionDigits: 1), '1.5 КБ');
+      expect(formatBytesLabel(1536, kbFractionDigits: 0), '2 КБ');
+      expect(formatBytesLabel(mb - 1, kbFractionDigits: 1), '1024.0 КБ');
+      expect(formatBytesLabel(mb - 1, kbFractionDigits: 0), '1024 КБ');
+
+      expect(formatBytesLabel(mb), '1.0 МБ');
+      expect(formatBytesLabel((1.5 * mb).round()), '1.5 МБ');
+      expect(formatBytesLabel(gb - 1), '1024.0 МБ');
+
+      expect(formatBytesLabel(gb), '1.00 ГБ');
+      expect(formatBytesLabel((2.25 * gb).round()), '2.25 ГБ');
+
+      expect(TelemetryFormatters.formatBytes(512), '512 Б');
+      expect(TelemetryFormatters.formatBytes(1536), '1.5 КБ');
+      expect(TelemetryFormatters.formatBytes(1536, kbFractionDigits: 0), '2 КБ');
+      expect(TelemetryFormatters.formatBytes(mb), '1.0 МБ');
+      expect(TelemetryFormatters.formatBytes(gb), '1.00 ГБ');
     });
   });
 }

@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../utils/media_and_formatters.dart' as media_fmt;
+
 bool get isFlutterTestRuntime => !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
 
 class TelemetryColors {
@@ -112,6 +114,12 @@ class TelemetryFormatters {
     }
     return clean.length > 68 ? '${clean.substring(0, 65)}…' : clean;
   }
+
+  static String formatBytes(int bytes, {int kbFractionDigits = 1}) =>
+      media_fmt.formatBytesLabel(bytes, kbFractionDigits: kbFractionDigits);
+
+  static bool isImagePath(String rawTarget, {bool allowHttp = true}) =>
+      media_fmt.isImagePath(rawTarget, allowHttp: allowHttp);
 }
 
 ThemeData buildTelemetryTheme() {

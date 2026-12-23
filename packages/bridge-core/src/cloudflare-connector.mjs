@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { createEnvelope, parseEnvelope } from '@agy-remote/protocol';
+import { terminateChildProcess } from './internal-helpers.mjs';
 
 export class CloudflareConnector extends EventEmitter {
   constructor() {
@@ -53,6 +54,12 @@ export class CloudflareConnector extends EventEmitter {
 
   isEdgeWsConnected() {
     return this.mode === 'edge-worker' && this.status === 'connected' && Boolean(this._ws);
+  }
+
+  getTunnelPid() {
+    return this._tunnelProc && this._tunnelProc.exitCode === null && this._tunnelProc.signalCode === null
+      ? (this._tunnelProc.pid ?? null)
+      : null;
   }
 
   getState() {
@@ -129,29 +136,7 @@ export class CloudflareConnector extends EventEmitter {
     this._tunnelProc = null;
     this._detachExitHook();
     if (proc) {
-      let killTimer = null;
-      const clearKillTimer = () => {
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = null;
-        }
-      };
-      if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-        proc.once?.('exit', clearKillTimer);
-        proc.once?.('close', clearKillTimer);
-        killTimer = setTimeout(() => {
-          killTimer = null;
-          try {
-            proc.kill('SIGKILL');
-          } catch {}
-        }, 500);
-        killTimer.unref?.();
-      }
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        clearKillTimer();
-      }
+      terminateChildProcess(proc, { graceMs: 500, processGroup: false });
     }
     this.edgeMobileCount = 0;
     this._setStatus('disconnected');

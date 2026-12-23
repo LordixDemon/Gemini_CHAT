@@ -7,13 +7,14 @@
  *   - Antigravity Sidecar UI Panel & VS Code Extension Control Panel
  * - Bridges bi-directionally with `CloudflareConnector` (`SessionRoomDO` or `cloudflared`)
  */
+import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
-  APPROVAL_MODES,
   DEFAULT_BRIDGE_PORT,
   buildPairingUrl,
   createEnvelope,
@@ -35,8 +36,14 @@ import {
 } from './http-helpers.mjs';
 import { upgradeToWebSocket } from './rfc6455-ws.mjs';
 import { dispatchClientRpc } from './rpc-router.mjs';
+import { CONV_ID_RE } from './internal-helpers.mjs';
+import {
+  routeInternalIpc,
+  routeMobileRest,
+  serveImageRequest,
+} from './lan-http-routes.mjs';
 import { LanDiscoveryBeacon } from './lan-discovery-beacon.mjs';
-import { PeerFederationManager, parseFederatedId } from './peer-federation.mjs';
+import { PeerFederationManager } from './peer-federation.mjs';
 import { ScheduleManager } from './schedule-manager.mjs';
 import {
   collectMacAddresses,
@@ -45,12 +52,12 @@ import {
   sendWakeOnLan,
 } from './host-telemetry.mjs';
 
+const execFileAsync = promisify(execFile);
+
 const _currentDir =
   typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
     ? dirname(fileURLToPath(import.meta.url))
     : process.cwd();
-
-const CONV_ID_RE = /^[a-z0-9-]{8,64}$/i;
 
 const STATIC_PWA_ROUTES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -61,6 +68,50 @@ const STATIC_PWA_ROUTES = new Map([
   ['/client/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/client/app.js', ['app.js', 'application/javascript; charset=utf-8']],
 ]);
+
+let _cachedBuildInfo = null;
+
+/* global __AGY_BRIDGE_VERSION__, __AGY_GIT_COMMIT__ */
+function resolveBridgeBuildInfo() {
+  if (_cachedBuildInfo) return _cachedBuildInfo;
+  let bridgeVersion = '1.0.0';
+  let gitCommit = '';
+  try {
+    if (typeof __AGY_BRIDGE_VERSION__ !== 'undefined' && __AGY_BRIDGE_VERSION__) {
+      bridgeVersion = String(__AGY_BRIDGE_VERSION__);
+    }
+  } catch {}
+  try {
+    if (typeof __AGY_GIT_COMMIT__ !== 'undefined' && __AGY_GIT_COMMIT__) {
+      gitCommit = String(__AGY_GIT_COMMIT__);
+    }
+  } catch {}
+  if (!gitCommit) {
+    try {
+      gitCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+        cwd: _currentDir,
+        encoding: 'utf-8',
+        timeout: 1000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {}
+  }
+  _cachedBuildInfo = { bridgeVersion, gitCommit };
+  return _cachedBuildInfo;
+}
+
+function resolveRamAlertThresholdMb() {
+  const raw =
+    typeof process.env.AGY_BRIDGE_RAM_ALERT_MB === 'string'
+      ? process.env.AGY_BRIDGE_RAM_ALERT_MB.trim()
+      : '';
+  if (!raw) return 600;
+  const v = Number(raw);
+  if (Number.isFinite(v) && v > 0) {
+    return Math.floor(Math.max(128, Math.min(16384, v)));
+  }
+  return 600;
+}
 
 function resolveWebClientDir(customDir) {
   const candidates = [
@@ -94,7 +145,10 @@ export class BridgeServer extends EventEmitter {
     this.webClientDir = resolveWebClientDir(opts.webClientDir);
 
     this.auth = new AuthManager({ stateDir: opts.stateDir });
-    this.brain = new BrainWatcher({ brainRoots: opts.brainRoots });
+    this.brain = new BrainWatcher({
+      brainRoots: opts.brainRoots,
+      thumbCacheDir: join(this.auth.stateDir, 'thumb-cache'),
+    });
     this._acpScanTimer = null;
     this._acpPendingConvIds = new Set();
     this._acpPendingForceAll = false;
@@ -180,6 +234,7 @@ export class BridgeServer extends EventEmitter {
     this.lastTaskCompletedAt = 0;
     this.lastStopRequestedAt = 0;
     this._prevSessionStatus = new Map();
+    this._updateInProgress = false;
 
     const enableDiscovery =
       opts.discoveryPort !== undefined ? opts.discoveryPort !== false : this.requestedPort !== 0;
@@ -328,6 +383,9 @@ export class BridgeServer extends EventEmitter {
       getMergedSessions: (limit, includeFederated) =>
         this._getMergedSessions(limit, includeFederated),
       getHostTelemetry: () => getHostTelemetry(),
+      getBridgeMetrics: () => this.getBridgeMetrics(),
+      getBridgeHealth: () => this.getBridgeHealth(),
+      runSelfUpdate: () => this.runSelfUpdate(),
       sendWakeOnLan: (mac, broadcastIp, port) => sendWakeOnLan(mac, broadcastIp, port),
       inspectEnvironment: (wsPath) =>
         inspectAgentEnvironment({
@@ -473,6 +531,173 @@ export class BridgeServer extends EventEmitter {
     });
   }
 
+  getBridgeMetrics() {
+    const { bridgeVersion, gitCommit } = resolveBridgeBuildInfo();
+    const mem = process.memoryUsage();
+    const rssBytes = mem.rss;
+    const thresholdMb = resolveRamAlertThresholdMb();
+    const rssMb = +(rssBytes / 1048576).toFixed(1);
+    let mobileLanClients = 0;
+    let inboundFederationPeers = 0;
+    for (const p of this.lanPeers) {
+      if (p?.meta?.isFederationPeer) inboundFederationPeers += 1;
+      else mobileLanClients += 1;
+    }
+    const cfState = this.cloudflare.getState();
+    const outboundPeers = this.peers ? this.peers.listPeers() : [];
+    const outboundPeersConnected = outboundPeers.filter((p) => p.status === 'connected').length;
+    return {
+      pid: process.pid,
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      bridgeVersion,
+      gitCommit,
+      uptimeSec: Math.floor(process.uptime()),
+      memory: {
+        rssBytes,
+        heapUsedBytes: mem.heapUsed,
+        heapTotalBytes: mem.heapTotal,
+        externalBytes: mem.external,
+        arrayBuffersBytes: mem.arrayBuffers || 0,
+      },
+      ramAlert: {
+        active: rssBytes >= thresholdMb * 1048576,
+        rssMb,
+        thresholdMb,
+      },
+      ws: {
+        mobileLanClients,
+        inboundFederationPeers,
+        edgeMobiles: cfState.edgeMobileCount || 0,
+        outboundPeersConnected,
+        outboundPeersTotal: outboundPeers.length,
+      },
+      childProcesses: {
+        mdnsPid: this.beacon?.getMdnsPid?.() ?? null,
+        cloudflaredPid: this.cloudflare?.getTunnelPid?.() ?? null,
+        cloudflaredStatus: cfState.status,
+      },
+      brain: this.brain.getMetrics(),
+      capturedAtMs: Date.now(),
+    };
+  }
+
+  _resolveValidatedRepoDir() {
+    const settings = this.auth?.getSettings?.() || {};
+    const allowed =
+      process.env.AGY_ALLOW_REMOTE_UPDATE === '1' || settings.allowRemoteUpdate === true;
+    if (!allowed) return '';
+    const repoDir = String(process.env.AGY_BRIDGE_REPO_DIR || settings.repoDir || '').trim();
+    if (!repoDir || !existsSync(repoDir)) return '';
+    const pkgPath = join(repoDir, 'package.json');
+    const gitDir = join(repoDir, '.git');
+    const installerPath = join(repoDir, 'scripts', 'install-agy-plugin.mjs');
+    if (!existsSync(pkgPath) || !existsSync(gitDir) || !existsSync(installerPath)) return '';
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
+      if (pkg?.name !== 'antigravity-remote-monorepo') return '';
+    } catch {
+      return '';
+    }
+    return repoDir;
+  }
+
+  _canRemoteUpdate() {
+    return Boolean(this._resolveValidatedRepoDir());
+  }
+
+  getBridgeHealth() {
+    const metrics = this.getBridgeMetrics();
+    return {
+      bridgeVersion: metrics.bridgeVersion,
+      gitCommit: metrics.gitCommit,
+      platform: metrics.platform,
+      uptimeSec: metrics.uptimeSec,
+      rssMb: metrics.ramAlert.rssMb,
+      heapUsedMb: +(metrics.memory.heapUsedBytes / 1048576).toFixed(1),
+      ramAlert: metrics.ramAlert.active,
+      ramAlertThresholdMb: metrics.ramAlert.thresholdMb,
+      cloudflaredStatus: metrics.childProcesses.cloudflaredStatus,
+      canRemoteUpdate: this._canRemoteUpdate(),
+    };
+  }
+
+  async runSelfUpdate() {
+    const repoDir = this._resolveValidatedRepoDir();
+    if (!repoDir) {
+      return {
+        ok: false,
+        error: 'Remote update is disabled or repository is not configured on this host',
+      };
+    }
+    if (this._updateInProgress) {
+      return { ok: false, error: 'Update already in progress' };
+    }
+    this._updateInProgress = true;
+    try {
+      let previousCommit = '';
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
+          cwd: repoDir,
+          timeout: 5000,
+          windowsHide: true,
+        });
+        previousCommit = stdout.trim();
+      } catch {}
+
+      const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], {
+        cwd: repoDir,
+        timeout: 10_000,
+        windowsHide: true,
+      });
+      if (statusOut.trim().length > 0) {
+        return { ok: false, error: 'Dirty working tree, update aborted' };
+      }
+
+      const pullRes = await execFileAsync('git', ['pull', '--ff-only', 'origin', 'main'], {
+        cwd: repoDir,
+        timeout: 60_000,
+        windowsHide: true,
+      });
+      const installRes = await execFileAsync(
+        process.execPath,
+        [join(repoDir, 'scripts', 'install-agy-plugin.mjs')],
+        {
+          cwd: repoDir,
+          timeout: 60_000,
+          windowsHide: true,
+        },
+      );
+      const { stdout: newCommitOut } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
+        cwd: repoDir,
+        timeout: 5000,
+        windowsHide: true,
+      });
+      const newCommit = newCommitOut.trim();
+      _cachedBuildInfo = null;
+      const output = [pullRes.stdout, pullRes.stderr, installRes.stdout, installRes.stderr]
+        .filter(Boolean)
+        .join('\n')
+        .trim()
+        .slice(0, 8000);
+      return {
+        ok: true,
+        previousCommit,
+        newCommit,
+        restarting: true,
+        output,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: String(err?.stderr || err?.message || err).trim().slice(0, 2000),
+      };
+    } finally {
+      this._updateInProgress = false;
+    }
+  }
+
   async start() {
     if (this.httpServer) return this.getControlStatus();
 
@@ -482,7 +707,7 @@ export class BridgeServer extends EventEmitter {
     this.httpServer = createServer((req, res) => {
       this._handleHttp(req, res).catch((err) => {
         const status = err?.message === 'Payload too large' ? 413 : 400;
-        sendJson(res, status, { ok: false, error: err.message });
+        sendJson(res, status, { ok: false, error: err.message }, req);
       });
     });
 
@@ -688,6 +913,7 @@ export class BridgeServer extends EventEmitter {
       activeWorkspace: this.driver.defaultWorkspace,
       macAddresses: collectMacAddresses(),
       schedulesCount: this.schedules.list().length,
+      bridgeHealth: this.getBridgeHealth(),
     };
   }
 
@@ -743,6 +969,7 @@ export class BridgeServer extends EventEmitter {
       queuedMessages: this.driver.listQueuedMessages(),
       schedules: this.schedules.list(),
       macAddresses,
+      bridgeHealth: this.getBridgeHealth(),
     };
   }
 
@@ -770,13 +997,18 @@ export class BridgeServer extends EventEmitter {
     }
 
     if (req.method === 'GET' && pathname === '/api/ping') {
-      return sendJson(res, 200, {
-        ok: true,
-        protocol: 'arp.v1',
-        machineId: this.auth.state.machineId,
-        machineName: this.auth.state.machineName,
-        ts: Date.now(),
-      });
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          protocol: 'arp.v1',
+          machineId: this.auth.state.machineId,
+          machineName: this.auth.state.machineName,
+          ts: Date.now(),
+        },
+        req,
+      );
     }
 
     if (req.method === 'POST' && pathname === '/api/pair') {
@@ -788,20 +1020,25 @@ export class BridgeServer extends EventEmitter {
         platform: body.platform,
       });
       if (!result.ok) {
-        return sendJson(res, 401, result);
+        return sendJson(res, 401, result, req);
       }
       this.emit('status_changed', this.getControlStatus());
       const cfState = this.cloudflare.getState();
-      return sendJson(res, 200, {
-        ...result,
-        port: this.port,
-        lanIp: this.getPrimaryLanIp(),
-        cloudflareUrl:
-          cfState.publicPairBaseUrl ||
-          cfState.edgeUrl ||
-          this.auth.getSettings().cloudflareEdgeUrl ||
-          '',
-      });
+      return sendJson(
+        res,
+        200,
+        {
+          ...result,
+          port: this.port,
+          lanIp: this.getPrimaryLanIp(),
+          cloudflareUrl:
+            cfState.publicPairBaseUrl ||
+            cfState.edgeUrl ||
+            this.auth.getSettings().cloudflareEdgeUrl ||
+            '',
+        },
+        req,
+      );
     }
 
     if (pathname.startsWith('/api/mobile/')) {
@@ -814,360 +1051,22 @@ export class BridgeServer extends EventEmitter {
 
     if (req.method === 'GET' && STATIC_PWA_ROUTES.has(pathname)) {
       const [fileName, contentType] = STATIC_PWA_ROUTES.get(pathname);
-      return serveStaticAsset(res, this.webClientDir, fileName, contentType);
+      return serveStaticAsset(res, this.webClientDir, fileName, contentType, req);
     }
 
-    return sendJson(res, 404, { ok: false, error: 'Not found' });
+    return sendJson(res, 404, { ok: false, error: 'Not found' }, req);
   }
 
-  async _serveImageRequest(res, url) {
-    const rawPath = url.searchParams.get('path') || '';
-    const convId = url.searchParams.get('conversationId') || '';
-    const explicitPeer = (url.searchParams.get('peerId') || '').trim();
-    const targetPeer =
-      (explicitPeer && this.peers.hasPeer(explicitPeer) ? explicitPeer : '') ||
-      (parseFederatedId(convId)?.peerId && this.peers.hasPeer(parseFederatedId(convId).peerId)
-        ? parseFederatedId(convId).peerId
-        : '');
-
-    let img;
-    if (targetPeer) {
-      img = await this.peers.fetchPeerImage(targetPeer, {
-        path: rawPath,
-        conversationId: convId,
-      });
-    } else {
-      const wsList = [
-        this.driver?.defaultWorkspace,
-        ...(this.driver?.listWorkspaces
-          ? this.driver.listWorkspaces(this.brain.listSessions(40)).map((w) => w.path)
-          : []),
-      ].filter(Boolean);
-      img = this.brain.readImageFile({
-        path: rawPath,
-        conversationId: convId,
-        allowedWorkspaces: wsList,
-      });
-    }
-
-    if (!img.ok) {
-      return sendJson(res, img.status || 404, {
-        ok: false,
-        error: img.error || 'Image unavailable',
-      });
-    }
-    res.writeHead(200, {
-      'Content-Type': img.mimeType,
-      'Content-Length': String(img.buffer.length),
-      'Cache-Control': 'private, max-age=3600',
-      'X-Content-Type-Options': 'nosniff',
-    });
-    res.end(img.buffer);
+  _serveImageRequest(res, url, req = null) {
+    return serveImageRequest(this, res, url, req);
   }
 
-  async _routeMobileRest(req, res, url, pathname) {
-    const token = extractBearerToken(req, url);
-    const device = this.auth.verifyDeviceToken(token);
-    if (!device) return sendJson(res, 401, { ok: false, error: 'Unauthorized device token' });
-
-    if (req.method === 'GET' && pathname === '/api/mobile/snapshot') {
-      const includeFederated = device.platform !== 'bridge-peer';
-      return sendJson(res, 200, { ok: true, ...this.getSnapshotPayload({ includeFederated }) });
-    }
-    if (req.method === 'GET' && pathname === '/api/mobile/image') {
-      return this._serveImageRequest(res, url);
-    }
-    if (req.method === 'POST' && pathname === '/api/mobile/upload') {
-      const body = await readJsonBody(req, 28 * 1024 * 1024);
-      const targetPeer =
-        (body.peerId && this.peers.hasPeer(body.peerId) ? String(body.peerId) : '') ||
-        (parseFederatedId(body.conversationId)?.peerId &&
-        this.peers.hasPeer(parseFederatedId(body.conversationId).peerId)
-          ? parseFederatedId(body.conversationId).peerId
-          : '');
-      if (targetPeer) {
-        const reply = await this.peers.proxyRpc(targetPeer, 'workspace.upload_file', {
-          fileName: body.fileName,
-          base64Data: body.base64Data,
-          workspace: body.workspace,
-        });
-        return sendJson(res, reply.type === 'error' ? 502 : 200, reply.payload || { ok: false });
-      }
-      const uploaded = this.driver.saveUploadedFile({
-        fileName: body.fileName,
-        base64Data: body.base64Data,
-        workspacePath: body.workspace,
-      });
-      return sendJson(res, 200, uploaded);
-    }
-    return sendJson(res, 404, { ok: false, error: 'Not found' });
+  _routeMobileRest(req, res, url, pathname) {
+    return routeMobileRest(this, req, res, url, pathname);
   }
 
-  async _routeInternalIpc(req, res, url, pathname) {
-    const secret = req.headers['x-bridge-secret'] || url.searchParams.get('secret') || '';
-    if (!this.auth.verifyIpcSecret(String(secret))) {
-      return sendJson(res, 403, { ok: false, error: 'Invalid X-Bridge-Secret' });
-    }
-
-    if (req.method === 'GET' && pathname === '/internal/status') {
-      return sendJson(res, 200, this.getControlStatus());
-    }
-
-    if (req.method === 'GET' && pathname === '/internal/image') {
-      return this._serveImageRequest(res, url);
-    }
-
-    if (req.method === 'GET' && pathname === '/internal/peers') {
-      return sendJson(res, 200, { ok: true, peers: this.peers.listPeers() });
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/peers/discover') {
-      const body = await readJsonBody(req).catch(() => ({}));
-      const discovered = await this.peers.discoverLan(body || {});
-      return sendJson(res, 200, { ok: true, discovered, peers: this.peers.listPeers() });
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/peers/pair') {
-      const body = await readJsonBody(req);
-      const result = await this.peers.pairPeer(body || {});
-      return sendJson(res, result.ok ? 200 : 400, {
-        ...result,
-        peers: this.peers.listPeers(),
-        status: this.getControlStatus(),
-      });
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/peers/remove') {
-      const body = await readJsonBody(req);
-      const ok = this.peers.removePeer(body.peerId);
-      return sendJson(res, 200, {
-        ok,
-        peers: this.peers.listPeers(),
-        status: this.getControlStatus(),
-      });
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/rpc') {
-      const body = await readJsonBody(req, 12 * 1024 * 1024);
-      const rpcType = String(body?.type || '').trim();
-      if (!rpcType) {
-        return sendJson(res, 400, { ok: false, error: 'RPC type is required' });
-      }
-      const reqId = String(body.reqId || `ipc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-      let replyEnv = null;
-      await dispatchClientRpc(
-        createEnvelope(rpcType, body.payload || {}, reqId),
-        {
-          deviceId: 'local-ipc',
-          deviceName: String(body.deviceName || 'Antigravity Local'),
-          isFederationPeer: false,
-          reply: (respEnv) => {
-            replyEnv = respEnv;
-          },
-        },
-        this._rpcServices(),
-      );
-      if (!replyEnv) {
-        return sendJson(res, 200, { ok: true, type: `${rpcType}.ok`, payload: {} });
-      }
-      return sendJson(res, replyEnv.type === 'error' ? 400 : 200, {
-        ok: replyEnv.type !== 'error',
-        type: replyEnv.type,
-        payload: replyEnv.payload || {},
-      });
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/shutdown') {
-      sendJson(res, 200, { ok: true, shuttingDown: true });
-      setImmediate(() => {
-        void this.stop();
-      });
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/rotate-pin') {
-      const pInfo = this.auth.rotatePairing();
-      void this.cloudflare.syncEdgePairing(pInfo, this.auth.getSettings().cloudflareEdgeSecret);
-      const st = this.getControlStatus();
-      this.emit('status_changed', st);
-      return sendJson(res, 200, st);
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/revoke-device') {
-      const body = await readJsonBody(req);
-      this.auth.revokeDevice(body.deviceId);
-      for (const peer of this.lanPeers) {
-        if (peer.meta.device.id === body.deviceId) {
-          peer.close(4001, 'Device revoked');
-        }
-      }
-      const st = this.getControlStatus();
-      this.emit('status_changed', st);
-      return sendJson(res, 200, st);
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/settings') {
-      const body = await readJsonBody(req);
-      const patch = {};
-      if (body.approvalMode && APPROVAL_MODES.includes(body.approvalMode)) {
-        patch.approvalMode = body.approvalMode;
-      }
-      if (typeof body.preferredLanIp === 'string') patch.preferredLanIp = body.preferredLanIp;
-      if (typeof body.cloudflareMode === 'string') patch.cloudflareMode = body.cloudflareMode;
-      if (typeof body.cloudflareEdgeUrl === 'string') {
-        patch.cloudflareEdgeUrl = body.cloudflareEdgeUrl.trim();
-      }
-      if (typeof body.cloudflareEdgeSecret === 'string') {
-        patch.cloudflareEdgeSecret = body.cloudflareEdgeSecret;
-      }
-
-      const nextSettings = this.auth.updateSettings(patch);
-      if ('cloudflareMode' in patch || 'cloudflareEdgeUrl' in patch || 'cloudflareEdgeSecret' in patch) {
-        this._applyCloudflareConfig(nextSettings);
-      }
-      this.broadcast(createEnvelope('settings.updated', nextSettings));
-      const st = this.getControlStatus();
-      this.emit('status_changed', st);
-      return sendJson(res, 200, st);
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/approval-decide') {
-      const body = await readJsonBody(req);
-      if (body.all === true || Array.isArray(body.ids)) {
-        const result = this.approvals.decideBatch({
-          ids: body.ids,
-          decision: body.decision,
-          reason: body.reason,
-          byDevice: 'Desktop IDE',
-        });
-        if (body.all === true) {
-          for (const p of this.peers.listPeers()) {
-            if (p.status === 'connected' && p.pendingApprovalsCount > 0) {
-              await this.peers
-                .proxyRpc(p.peerId, 'approval.decide_batch', {
-                  decision: body.decision,
-                  reason: body.reason,
-                })
-                .catch(() => {});
-            }
-          }
-        } else if (Array.isArray(body.ids)) {
-          const byPeer = new Map();
-          for (const rawId of body.ids) {
-            const parsed = parseFederatedId(rawId);
-            if (parsed && this.peers.hasPeer(parsed.peerId)) {
-              if (!byPeer.has(parsed.peerId)) byPeer.set(parsed.peerId, []);
-              byPeer.get(parsed.peerId).push(rawId);
-            }
-          }
-          for (const [peerId, ids] of byPeer.entries()) {
-            await this.peers
-              .proxyRpc(peerId, 'approval.decide_batch', {
-                ids,
-                decision: body.decision,
-                reason: body.reason,
-              })
-              .catch(() => {});
-          }
-        }
-        return sendJson(res, 200, { ...result, status: this.getControlStatus() });
-      }
-      const parsedId = parseFederatedId(body.id);
-      if (parsedId && this.peers.hasPeer(parsedId.peerId)) {
-        const reply = await this.peers.proxyRpc(parsedId.peerId, 'approval.decide', body);
-        return sendJson(res, 200, { ...(reply.payload || {}), status: this.getControlStatus() });
-      }
-      const result = this.approvals.decide({
-        id: body.id,
-        decision: body.decision,
-        reason: body.reason,
-        byDevice: 'Desktop IDE',
-      });
-      return sendJson(res, 200, result);
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/changes-action') {
-      const body = await readJsonBody(req);
-      if (body.action === 'revert') {
-        this.changes.revertChanges({ paths: body.paths, all: Boolean(body.all) });
-      } else {
-        this.changes.saveChanges({ paths: body.paths });
-      }
-      return sendJson(res, 200, this.getControlStatus());
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/hook/pre-tool') {
-      const hookPayload = await readJsonBody(req);
-      this.driver.registerHookContext(hookPayload);
-      const decisionObj = await this.approvals.evaluateHook(hookPayload);
-      return sendJson(res, 200, decisionObj);
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/hook/post-tool') {
-      const hookPayload = await readJsonBody(req);
-      this.driver.registerHookContext(hookPayload);
-      const recorded = this.changes.recordAfterWrite(
-        hookPayload,
-        this.driver.defaultWorkspace,
-      );
-      return sendJson(res, 200, { ok: true, recorded });
-    }
-
-    if (req.method === 'POST' && pathname === '/internal/hook/lifecycle') {
-      const hookPayload = await readJsonBody(req);
-      const isStop = hookPayload?.hookEventName === 'Stop';
-      const isWorkspaceHeartbeat = hookPayload?.hookEventName === 'WorkspaceHeartbeat';
-      if (isStop) {
-        this._completeTaskAndSaveAll();
-      }
-      if (
-        hookPayload?.hookEventName === 'PreInvocation' &&
-        typeof hookPayload.conversationId === 'string' &&
-        hookPayload.conversationId
-      ) {
-        this.approvals.clearStop(hookPayload.conversationId);
-        this.brain.clearSessionStopped(hookPayload.conversationId);
-        const queued = this.driver.consumeQueuedMessages(hookPayload.conversationId);
-        const mirrors =
-          this.driver.consumeDesktopMirrorMessages?.(hookPayload.conversationId) || [];
-        this.driver.registerHookContext(hookPayload);
-        const combinedPrompts = [];
-        const seenPrompts = new Set();
-        for (const item of [...mirrors, ...queued]) {
-          const text = typeof item?.prompt === 'string' ? item.prompt : '';
-          const trimmed = text.trim();
-          if (!trimmed || seenPrompts.has(trimmed)) continue;
-          seenPrompts.add(trimmed);
-          combinedPrompts.push(text);
-        }
-        if (combinedPrompts.length > 0) {
-          return sendJson(res, 200, {
-            injectSteps: combinedPrompts.map((userMessage) => ({ userMessage })),
-          });
-        }
-      } else {
-        this.driver.registerHookContext(hookPayload);
-      }
-      if (!isWorkspaceHeartbeat) {
-        const hookConvId =
-          typeof hookPayload?.conversationId === 'string' ? hookPayload.conversationId.trim() : '';
-        if (hookConvId && hookConvId !== 'global' && CONV_ID_RE.test(hookConvId)) {
-          this.brain.scheduleScan(250, {
-            emitEvents: true,
-            full: false,
-            onlyConvId: hookConvId,
-          });
-        } else {
-          this.brain.scheduleScan(250, {
-            emitEvents: true,
-            full: hookPayload?.hookEventName === 'SessionStart',
-          });
-        }
-      }
-      return sendJson(res, 200, isStop ? { decision: 'allow' } : {});
-    }
-
-    return sendJson(res, 404, { ok: false, error: 'Unknown internal route' });
+  _routeInternalIpc(req, res, url, pathname) {
+    return routeInternalIpc(this, req, res, url, pathname);
   }
 
   _handleUpgrade(req, socket, head) {

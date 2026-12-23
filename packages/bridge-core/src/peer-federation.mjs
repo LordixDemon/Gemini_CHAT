@@ -5,200 +5,31 @@
  * exposing their chats, images, artifacts, approvals, questions, Git, and terminal
  * transparently via compound virtual IDs (`peer:<peerId>:<remoteId>`) with strict anti-loop guards.
  */
-import { createSocket } from 'node:dgram';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import {
-  DEFAULT_BRIDGE_PORT,
   createEnvelope,
   parseEnvelope,
   parsePairingInput,
 } from '@agy-remote/protocol';
+import { DEFAULT_DISCOVERY_UDP_PORT } from './lan-discovery-beacon.mjs';
+import { readJsonFileSafe, writeJsonFile } from './internal-helpers.mjs';
 import {
-  DEFAULT_DISCOVERY_UDP_PORT,
-  DISCOVERY_PROBE_MAGIC,
-} from './lan-discovery-beacon.mjs';
+  FEDERATED_ID_PREFIX,
+  discoverLanBridges,
+  makeFederatedId,
+  normalizePeerLanUrl,
+  parseFederatedId,
+} from './lan-peer-discovery.mjs';
 
-export const FEDERATED_ID_PREFIX = 'peer:';
+export {
+  FEDERATED_ID_PREFIX,
+  discoverLanBridges,
+  makeFederatedId,
+  parseFederatedId,
+};
+
 const MAX_PEER_PENDING_ITEMS = 50;
-
-/**
- * Builds a collision-free virtual ID referencing a resource on a LAN peer.
- * @param {string} peerId
- * @param {string} remoteId
- */
-export function makeFederatedId(peerId, remoteId) {
-  const p = String(peerId || '').trim();
-  const r = String(remoteId || '').trim();
-  if (!p || !r) return r;
-  const prefix = `${FEDERATED_ID_PREFIX}${p}:`;
-  if (r.startsWith(prefix)) return r;
-  return `${prefix}${r}`;
-}
-
-/**
- * Parses a virtual federated ID (`peer:<peerId>:<remoteId>`) or returns `null` for local IDs.
- * @param {string} rawId
- * @returns {{ peerId: string, remoteId: string } | null}
- */
-export function parseFederatedId(rawId) {
-  const s = String(rawId || '').trim();
-  if (!s.startsWith(FEDERATED_ID_PREFIX)) return null;
-  const rest = s.slice(FEDERATED_ID_PREFIX.length);
-  const sepIdx = rest.indexOf(':');
-  if (sepIdx <= 0 || sepIdx === rest.length - 1) return null;
-  return {
-    peerId: rest.slice(0, sepIdx),
-    remoteId: rest.slice(sepIdx + 1),
-  };
-}
-
-function normalizePeerLanUrl(rawUrl) {
-  let s = String(rawUrl || '').trim();
-  if (!s) return '';
-  if (!/^https?:\/\//i.test(s)) {
-    s = `http://${s}`;
-  }
-  try {
-    const u = new URL(s);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    const port = u.port || (u.protocol === 'http:' ? String(DEFAULT_BRIDGE_PORT) : '');
-    const host = port ? `${u.hostname}:${port}` : u.hostname;
-    return `${u.protocol}//${host}`;
-  } catch {
-    return '';
-  }
-}
-
-function ipv4ToInt(ip) {
-  const parts = String(ip || '').split('.').map((x) => Number(x));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return null;
-  }
-  return (((parts[0] << 24) >>> 0) + ((parts[1] << 16) >>> 0) + ((parts[2] << 8) >>> 0) + parts[3]) >>> 0;
-}
-
-function intToIpv4(num) {
-  return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.');
-}
-
-function computeLanBroadcastTargets() {
-  const targets = new Set(['255.255.255.255']);
-  try {
-    const nets = networkInterfaces();
-    for (const addrs of Object.values(nets || {})) {
-      for (const addr of addrs || []) {
-        if (addr.internal || (addr.family !== 'IPv4' && addr.family !== 4)) continue;
-        const ipInt = ipv4ToInt(addr.address);
-        const maskInt = ipv4ToInt(addr.netmask);
-        if (ipInt !== null && maskInt !== null) {
-          const bcast = ((ipInt & maskInt) | (~maskInt >>> 0)) >>> 0;
-          targets.add(intToIpv4(bcast));
-        }
-      }
-    }
-  } catch {}
-  return [...targets];
-}
-
-/**
- * Broadcasts `AGY_REMOTE_DISCOVER_V1` over UDP to locate live Antigravity Bridges on the LAN.
- * @param {{
- *   timeoutMs?: number,
- *   udpPort?: number,
- *   excludeMachineId?: string,
- *   extraTargets?: string[],
- * }} [opts]
- */
-export function discoverLanBridges(opts = {}) {
-  const timeoutMs = Math.max(150, Math.min(5000, Number(opts.timeoutMs) || 1100));
-  const udpPort = Number(opts.udpPort) || DEFAULT_DISCOVERY_UDP_PORT;
-  const excludeMachineId = String(opts.excludeMachineId || '').trim();
-  const extraTargets = Array.isArray(opts.extraTargets) ? opts.extraTargets : [];
-
-  return new Promise((resolve) => {
-    const found = new Map();
-    let settled = false;
-    let timer = null;
-    let retryTimer = null;
-    let sock = null;
-
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (sock) {
-        try {
-          sock.close();
-        } catch {}
-        sock = null;
-      }
-      resolve([...found.values()].sort((a, b) => a.machineName.localeCompare(b.machineName)));
-    };
-
-    try {
-      sock = createSocket({ type: 'udp4', reuseAddr: true });
-      sock.on('error', () => finish());
-      sock.on('message', (msg, rinfo) => {
-        try {
-          const obj = JSON.parse(msg.toString('utf-8'));
-          if (obj?.type !== 'bridge.beacon' || !obj.machineId || !obj.port) return;
-          const mId = String(obj.machineId).trim();
-          if (excludeMachineId && mId === excludeMachineId) return;
-          const lanIp = String(obj.lanIp || rinfo.address || '').trim() || rinfo.address;
-          const lanUrl = normalizePeerLanUrl(obj.lanUrl || `http://${lanIp}:${obj.port}`);
-          if (!lanUrl) return;
-          found.set(mId, {
-            machineId: mId,
-            machineName: String(obj.machineName || lanIp),
-            port: Number(obj.port) || DEFAULT_BRIDGE_PORT,
-            lanIp,
-            lanUrl,
-            lastSeenAt: Date.now(),
-          });
-        } catch {}
-      });
-
-      sock.bind(0, '0.0.0.0', () => {
-        try {
-          sock.setBroadcast(true);
-        } catch {}
-        const probe = Buffer.from(DISCOVERY_PROBE_MAGIC, 'utf-8');
-        const targets = new Set([...computeLanBroadcastTargets(), ...extraTargets]);
-        const sendProbe = () => {
-          if (!sock || settled) return;
-          for (const target of targets) {
-            try {
-              sock.send(probe, udpPort, target);
-            } catch {}
-          }
-        };
-        sendProbe();
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          sendProbe();
-        }, Math.min(350, Math.floor(timeoutMs / 3)));
-        retryTimer.unref?.();
-        timer = setTimeout(() => {
-          timer = null;
-          finish();
-        }, timeoutMs);
-        timer.unref?.();
-      });
-    } catch {
-      finish();
-    }
-  });
-}
 
 function getExpectedReplyTypes(reqType) {
   if (reqType === 'chat.new') return new Set(['chat.send.result', 'error']);
@@ -235,19 +66,15 @@ export class PeerFederationManager extends EventEmitter {
   }
 
   _loadPeers() {
-    if (!existsSync(this.peersFile)) return;
-    try {
-      const parsed = JSON.parse(readFileSync(this.peersFile, 'utf-8'));
-      const list = Array.isArray(parsed?.peers) ? parsed.peers : [];
-      for (const item of list) {
-        if (!item?.peerId || !item?.lanUrl || !item?.deviceToken) continue;
-        this._peers.set(item.peerId, this._createPeerRuntime(item));
-      }
-    } catch {}
+    const parsed = readJsonFileSafe(this.peersFile, null);
+    const list = Array.isArray(parsed?.peers) ? parsed.peers : [];
+    for (const item of list) {
+      if (!item?.peerId || !item?.lanUrl || !item?.deviceToken) continue;
+      this._peers.set(item.peerId, this._createPeerRuntime(item));
+    }
   }
 
   _savePeers() {
-    mkdirSync(dirname(this.peersFile), { recursive: true });
     const serialized = [...this._peers.values()].map((rt) => ({
       peerId: rt.peerId,
       machineName: rt.machineName,
@@ -256,7 +83,7 @@ export class PeerFederationManager extends EventEmitter {
       addedAt: rt.addedAt,
       enabled: rt.enabled !== false,
     }));
-    writeFileSync(this.peersFile, JSON.stringify({ peers: serialized }, null, 2), { mode: 0o600 });
+    writeJsonFile(this.peersFile, { peers: serialized }, { mode: 0o600 });
   }
 
   _createPeerRuntime(config) {
@@ -291,6 +118,7 @@ export class PeerFederationManager extends EventEmitter {
       pendingChanges: [],
       queuedMessages: [],
       macAddresses: [],
+      health: null,
     };
   }
 
@@ -370,6 +198,7 @@ export class PeerFederationManager extends EventEmitter {
         approvalMode: rt.approvalMode,
         pendingApprovalsCount: rt.pendingApprovals.length,
         pendingQuestionsCount: rt.pendingQuestions.length,
+        health: rt.health,
       }))
       .sort((a, b) => a.machineName.localeCompare(b.machineName));
   }
@@ -703,8 +532,45 @@ export class PeerFederationManager extends EventEmitter {
     };
   }
 
+  _normalizePeerHealth(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    return {
+      bridgeVersion: String(raw.bridgeVersion || '').slice(0, 40),
+      gitCommit: String(raw.gitCommit || '').slice(0, 40),
+      platform: String(raw.platform || '').slice(0, 32),
+      uptimeSec: Number.isFinite(Number(raw.uptimeSec)) ? Math.max(0, Math.floor(Number(raw.uptimeSec))) : 0,
+      rssMb: Number.isFinite(Number(raw.rssMb)) ? Math.max(0, Number(raw.rssMb)) : 0,
+      heapUsedMb: Number.isFinite(Number(raw.heapUsedMb)) ? Math.max(0, Number(raw.heapUsedMb)) : 0,
+      ramAlert: Boolean(raw.ramAlert),
+      ramAlertThresholdMb: Number.isFinite(Number(raw.ramAlertThresholdMb)) ? Math.max(0, Math.floor(Number(raw.ramAlertThresholdMb))) : 600,
+      cloudflaredStatus: String(raw.cloudflaredStatus || '').slice(0, 32),
+      canRemoteUpdate: Boolean(raw.canRemoteUpdate),
+    };
+  }
+
+  _applyPeerHealth(rt, rawNext) {
+    const next = this._normalizePeerHealth(rawNext);
+    if (!next) return;
+    const prev = rt.health;
+    rt.health = next;
+    const changed =
+      !prev ||
+      prev.ramAlert !== next.ramAlert ||
+      prev.gitCommit !== next.gitCommit ||
+      prev.canRemoteUpdate !== next.canRemoteUpdate ||
+      prev.cloudflaredStatus !== next.cloudflaredStatus ||
+      Math.abs((Number(next.rssMb) || 0) - (Number(prev.rssMb) || 0)) >= 5;
+    if (changed) {
+      this.emit('peers_updated', this.listPeers());
+    }
+  }
+
   _handlePeerEnvelope(rt, env) {
     const p = env.payload || {};
+
+    if (env.type === 'server.pong' && p.bridgeHealth && typeof p.bridgeHealth === 'object') {
+      this._applyPeerHealth(rt, p.bridgeHealth);
+    }
 
     // Resolve awaiting RPC first
     if (env.reqId && rt.pendingRpc.has(env.reqId)) {
@@ -717,49 +583,53 @@ export class PeerFederationManager extends EventEmitter {
       }
     }
 
+    if (this._handleSnapshotEnvelope(rt, env, p)) return;
+    if (this._handleSessionEnvelope(rt, env, p)) return;
+    if (this._handleApprovalQuestionEnvelope(rt, env, p)) return;
+    this._handleControlEnvelope(rt, env, p);
+  }
+
+  _handleSnapshotEnvelope(rt, env, p) {
+    if (env.type !== 'server.hello' && env.type !== 'host.snapshot') return false;
+    if (p.machineName && p.machineName !== rt.machineName) {
+      rt.machineName = String(p.machineName);
+      this._savePeers();
+    }
+    if (Array.isArray(p.sessions)) {
+      rt.sessions = p.sessions.filter((s) => !s?.isRemotePeer && !parseFederatedId(s?.id));
+    }
+    if (Array.isArray(p.workspaces)) rt.workspaces = p.workspaces;
+    if (typeof p.activeWorkspace === 'string') rt.activeWorkspace = p.activeWorkspace;
+    if (Array.isArray(p.availableModels)) rt.availableModels = p.availableModels;
+    if (typeof p.defaultModel === 'string') rt.defaultModel = p.defaultModel;
+    if (typeof p.resolvedDefaultModel === 'string') rt.resolvedDefaultModel = p.resolvedDefaultModel;
+    if (typeof p.approvalMode === 'string') rt.approvalMode = p.approvalMode;
+    if (p.sessionApprovalModes && typeof p.sessionApprovalModes === 'object') {
+      rt.sessionApprovalModes = p.sessionApprovalModes;
+    }
+    if (Array.isArray(p.pendingApprovals)) {
+      rt.pendingApprovals = p.pendingApprovals
+        .filter((a) => !a?.isRemotePeer && !parseFederatedId(a?.id))
+        .slice(-MAX_PEER_PENDING_ITEMS);
+    }
+    if (Array.isArray(p.pendingQuestions)) {
+      rt.pendingQuestions = p.pendingQuestions
+        .filter((q) => !q?.isRemotePeer && !parseFederatedId(q?.id))
+        .slice(-MAX_PEER_PENDING_ITEMS);
+    }
+    if (Array.isArray(p.pendingChanges)) rt.pendingChanges = p.pendingChanges;
+    if (Array.isArray(p.queuedMessages)) rt.queuedMessages = p.queuedMessages;
+    if (Array.isArray(p.macAddresses)) rt.macAddresses = p.macAddresses;
+    if (p.bridgeHealth && typeof p.bridgeHealth === 'object') {
+      rt.health = this._normalizePeerHealth(p.bridgeHealth);
+    }
+    this.emit('peers_updated', this.listPeers());
+    this.emit('sessions_updated');
+    return true;
+  }
+
+  _handleSessionEnvelope(rt, env, p) {
     switch (env.type) {
-      case 'server.pong': {
-        if (rt.pingSentAt) {
-          rt.latencyMs = Math.max(1, Date.now() - rt.pingSentAt);
-          rt.pingSentAt = 0;
-        }
-        break;
-      }
-      case 'server.hello':
-      case 'host.snapshot': {
-        if (p.machineName && p.machineName !== rt.machineName) {
-          rt.machineName = String(p.machineName);
-          this._savePeers();
-        }
-        if (Array.isArray(p.sessions)) {
-          rt.sessions = p.sessions.filter((s) => !s?.isRemotePeer && !parseFederatedId(s?.id));
-        }
-        if (Array.isArray(p.workspaces)) rt.workspaces = p.workspaces;
-        if (typeof p.activeWorkspace === 'string') rt.activeWorkspace = p.activeWorkspace;
-        if (Array.isArray(p.availableModels)) rt.availableModels = p.availableModels;
-        if (typeof p.defaultModel === 'string') rt.defaultModel = p.defaultModel;
-        if (typeof p.resolvedDefaultModel === 'string') rt.resolvedDefaultModel = p.resolvedDefaultModel;
-        if (typeof p.approvalMode === 'string') rt.approvalMode = p.approvalMode;
-        if (p.sessionApprovalModes && typeof p.sessionApprovalModes === 'object') {
-          rt.sessionApprovalModes = p.sessionApprovalModes;
-        }
-        if (Array.isArray(p.pendingApprovals)) {
-          rt.pendingApprovals = p.pendingApprovals
-            .filter((a) => !a?.isRemotePeer && !parseFederatedId(a?.id))
-            .slice(-MAX_PEER_PENDING_ITEMS);
-        }
-        if (Array.isArray(p.pendingQuestions)) {
-          rt.pendingQuestions = p.pendingQuestions
-            .filter((q) => !q?.isRemotePeer && !parseFederatedId(q?.id))
-            .slice(-MAX_PEER_PENDING_ITEMS);
-        }
-        if (Array.isArray(p.pendingChanges)) rt.pendingChanges = p.pendingChanges;
-        if (Array.isArray(p.queuedMessages)) rt.queuedMessages = p.queuedMessages;
-        if (Array.isArray(p.macAddresses)) rt.macAddresses = p.macAddresses;
-        this.emit('peers_updated', this.listPeers());
-        this.emit('sessions_updated');
-        break;
-      }
       case 'sessions.updated':
       case 'sessions.list.result': {
         if (Array.isArray(p.sessions)) {
@@ -767,10 +637,10 @@ export class PeerFederationManager extends EventEmitter {
           this.emit('sessions_updated');
           this.emit('peers_updated', this.listPeers());
         }
-        break;
+        return true;
       }
       case 'session.steps_delta': {
-        if (!p.conversationId || parseFederatedId(p.conversationId)) break;
+        if (!p.conversationId || parseFederatedId(p.conversationId)) return true;
         const taggedSummary = p.summary ? this._tagSessionSummary(rt, p.summary) : undefined;
         this.emit(
           'peer_event',
@@ -783,10 +653,10 @@ export class PeerFederationManager extends EventEmitter {
             isRemotePeer: true,
           }),
         );
-        break;
+        return true;
       }
       case 'session.stream_chunk': {
-        if (!p.conversationId || parseFederatedId(p.conversationId)) break;
+        if (!p.conversationId || parseFederatedId(p.conversationId)) return true;
         this.emit(
           'peer_event',
           createEnvelope('session.stream_chunk', {
@@ -797,7 +667,7 @@ export class PeerFederationManager extends EventEmitter {
             isRemotePeer: true,
           }),
         );
-        break;
+        return true;
       }
       case 'session.stopped': {
         if (p.conversationId && !parseFederatedId(p.conversationId)) {
@@ -814,10 +684,17 @@ export class PeerFederationManager extends EventEmitter {
             }),
           );
         }
-        break;
+        return true;
       }
+      default:
+        return false;
+    }
+  }
+
+  _handleApprovalQuestionEnvelope(rt, env, p) {
+    switch (env.type) {
       case 'approval.requested': {
-        if (!p.id || p.isRemotePeer || parseFederatedId(p.id)) break;
+        if (!p.id || p.isRemotePeer || parseFederatedId(p.id)) return true;
         rt.pendingApprovals = rt.pendingApprovals.filter((a) => a.id !== p.id);
         rt.pendingApprovals.push(p);
         if (rt.pendingApprovals.length > MAX_PEER_PENDING_ITEMS) {
@@ -826,10 +703,10 @@ export class PeerFederationManager extends EventEmitter {
         const tagged = this._tagApproval(rt, p);
         if (tagged) this.emit('peer_event', createEnvelope('approval.requested', tagged));
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
       }
       case 'approval.resolved': {
-        if (!p.id || parseFederatedId(p.id)) break;
+        if (!p.id || parseFederatedId(p.id)) return true;
         rt.pendingApprovals = rt.pendingApprovals.filter((a) => a.id !== p.id);
         this.emit(
           'peer_event',
@@ -841,10 +718,10 @@ export class PeerFederationManager extends EventEmitter {
           }),
         );
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
       }
       case 'question.requested': {
-        if (!p.id || p.isRemotePeer || parseFederatedId(p.id)) break;
+        if (!p.id || p.isRemotePeer || parseFederatedId(p.id)) return true;
         rt.pendingQuestions = rt.pendingQuestions.filter((q) => q.id !== p.id);
         rt.pendingQuestions.push(p);
         if (rt.pendingQuestions.length > MAX_PEER_PENDING_ITEMS) {
@@ -853,10 +730,10 @@ export class PeerFederationManager extends EventEmitter {
         const tagged = this._tagQuestion(rt, p);
         if (tagged) this.emit('peer_event', createEnvelope('question.requested', tagged));
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
       }
       case 'question.resolved': {
-        if (!p.id || parseFederatedId(p.id)) break;
+        if (!p.id || parseFederatedId(p.id)) return true;
         rt.pendingQuestions = rt.pendingQuestions.filter((q) => q.id !== p.id);
         this.emit(
           'peer_event',
@@ -868,36 +745,53 @@ export class PeerFederationManager extends EventEmitter {
           }),
         );
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  _handleControlEnvelope(rt, env, p) {
+    switch (env.type) {
+      case 'server.pong': {
+        if (rt.pingSentAt) {
+          rt.latencyMs = Math.max(1, Date.now() - rt.pingSentAt);
+          rt.pingSentAt = 0;
+        }
+        if (p.bridgeHealth && typeof p.bridgeHealth === 'object') {
+          this._applyPeerHealth(rt, p.bridgeHealth);
+        }
+        return true;
       }
       case 'models.list.result': {
         if (Array.isArray(p.models)) rt.availableModels = p.models;
         if (typeof p.defaultModel === 'string') rt.defaultModel = p.defaultModel;
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
       }
       case 'workspace.selected':
       case 'workspaces.list.result': {
         if (Array.isArray(p.workspaces)) rt.workspaces = p.workspaces;
         if (typeof p.activeWorkspace === 'string') rt.activeWorkspace = p.activeWorkspace;
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
       }
       case 'settings.updated': {
         if (typeof p.approvalMode === 'string') rt.approvalMode = p.approvalMode;
         if (typeof p.defaultModel === 'string') rt.defaultModel = p.defaultModel;
         this.emit('peers_updated', this.listPeers());
-        break;
+        return true;
       }
       case 'session.approval_mode.updated': {
         if (p.sessionApprovalModes && typeof p.sessionApprovalModes === 'object') {
           rt.sessionApprovalModes = p.sessionApprovalModes;
           this.emit('peers_updated', this.listPeers());
         }
-        break;
+        return true;
       }
       default:
-        break;
+        return false;
     }
   }
 
@@ -1056,7 +950,7 @@ export class PeerFederationManager extends EventEmitter {
   /**
    * Fetches binary image bytes directly from a LAN peer's `/api/mobile/image` endpoint.
    */
-  async fetchPeerImage(peerId, { path: rawPath, conversationId = '' } = {}) {
+  async fetchPeerImage(peerId, { path: rawPath, conversationId = '', thumb = false, maxWidth } = {}) {
     const rt = this._peers.get(String(peerId || '').trim());
     if (!rt) return { ok: false, status: 404, error: 'Unknown LAN peer' };
 
@@ -1067,6 +961,12 @@ export class PeerFederationManager extends EventEmitter {
     const u = new URL('/api/mobile/image', rt.lanUrl);
     u.searchParams.set('path', String(rawPath || ''));
     if (remoteConvId) u.searchParams.set('conversationId', String(remoteConvId));
+    if (thumb) {
+      u.searchParams.set('thumb', '1');
+      if (Number.isFinite(Number(maxWidth)) && Number(maxWidth) > 0) {
+        u.searchParams.set('w', String(Math.floor(Number(maxWidth))));
+      }
+    }
 
     try {
       const res = await this.fetchImpl(u.toString(), {
@@ -1082,9 +982,47 @@ export class PeerFederationManager extends EventEmitter {
         status: 200,
         mimeType: res.headers.get('content-type') || 'image/png',
         buffer: Buffer.from(ab),
+        isThumbnail: res.headers.get('x-image-thumbnail') === '1',
       };
     } catch (err) {
       return { ok: false, status: 502, error: `Peer image fetch failed: ${err.message}` };
+    }
+  }
+
+  /**
+   * Uploads a file directly to a connected LAN peer's `/api/mobile/upload` endpoint.
+   */
+  async uploadFileToPeer(peerId, { fileName, base64Data, workspace = '' } = {}) {
+    const rt = this._peers.get(String(peerId || '').trim());
+    if (!rt || !rt.lanUrl || !rt.deviceToken) {
+      return { ok: false, error: 'Peer not connected' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    timer.unref?.();
+    try {
+      const res = await this.fetchImpl(`${rt.lanUrl}/api/mobile/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${rt.deviceToken}`,
+        },
+        body: JSON.stringify({ fileName, base64Data, workspace }),
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        return {
+          ...(data && typeof data === 'object' ? data : {}),
+          ok: false,
+          error: data?.error || `Peer upload HTTP ${res.status}`,
+        };
+      }
+      return data || { ok: false, error: 'Empty response from peer upload' };
+    } catch (err) {
+      return { ok: false, error: `Peer upload failed: ${err?.message || String(err)}` };
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

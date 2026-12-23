@@ -27,13 +27,32 @@ class SessionsView extends StatefulWidget {
 class _SessionsViewState extends State<SessionsView> {
   final _searchCtrl = TextEditingController();
   String _query = '';
-  String _statusFilter = 'all'; // 'all' | 'working' | 'pinned'
+  String _statusFilter = 'all'; // 'all' | 'inbox' | 'working' | 'ask_question' | 'approval' | 'error' | 'pinned'
+  String _hostFilter = 'all';   // 'all' | 'local' | <peerId>
   String? _lastMachineId;
 
   @override
   void initState() {
     super.initState();
     _lastMachineId = widget.controller.activeMachine?.machineId;
+  }
+
+  @override
+  void didUpdateWidget(covariant SessionsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _resetFiltersIfMachineChanged(widget.controller.activeMachine?.machineId);
+  }
+
+  void _resetFiltersIfMachineChanged(String? currentMachineId) {
+    if (currentMachineId != _lastMachineId) {
+      _lastMachineId = currentMachineId;
+      _query = '';
+      _statusFilter = 'all';
+      _hostFilter = 'all';
+      if (_searchCtrl.text.isNotEmpty) {
+        _searchCtrl.clear();
+      }
+    }
   }
 
   @override
@@ -157,27 +176,80 @@ class _SessionsViewState extends State<SessionsView> {
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
-    final currentMachineId = ctrl.activeMachine?.machineId;
-    if (currentMachineId != _lastMachineId) {
-      _lastMachineId = currentMachineId;
-      _query = '';
-      _statusFilter = 'all';
-      if (_searchCtrl.text.isNotEmpty) {
-        _searchCtrl.clear();
+    _resetFiltersIfMachineChanged(ctrl.activeMachine?.machineId);
+    final q = _query.trim();
+    final hasMultiHost =
+        ctrl.lanPeers.isNotEmpty || ctrl.sessions.any((s) => s.isRemotePeer);
+    final hostEntries = <({String key, String label, bool online, int attention})>[];
+    if (hasMultiHost) {
+      hostEntries.add((
+        key: 'all',
+        label: 'Все ПК',
+        online: ctrl.phase == ConnectionPhase.connected,
+        attention: ctrl.inboxCount,
+      ));
+      hostEntries.add((
+        key: 'local',
+        label: TelemetryFormatters.cleanMachineName(
+          ctrl.activeMachine?.machineName ?? 'Этот ПК',
+        ),
+        online: ctrl.phase == ConnectionPhase.connected,
+        attention: ctrl.countAttentionForHost('local'),
+      ));
+      final seenPeerIds = <String>{};
+      for (final peer in ctrl.lanPeers) {
+        if (peer.peerId.isEmpty || !seenPeerIds.add(peer.peerId)) continue;
+        hostEntries.add((
+          key: peer.peerId,
+          label: TelemetryFormatters.cleanMachineName(peer.machineName),
+          online: peer.isConnected,
+          attention: ctrl.countAttentionForHost(peer.peerId),
+        ));
+      }
+      for (final s in ctrl.sessions) {
+        if (!s.isRemotePeer || s.hostId.isEmpty || !seenPeerIds.add(s.hostId)) {
+          continue;
+        }
+        hostEntries.add((
+          key: s.hostId,
+          label: TelemetryFormatters.cleanMachineName(
+            s.hostName.isNotEmpty ? s.hostName : s.hostId,
+          ),
+          online: false,
+          attention: ctrl.countAttentionForHost(s.hostId),
+        ));
       }
     }
-    final q = _query.trim();
+    final effectiveHostFilter = (_hostFilter == 'all' ||
+            (hasMultiHost && hostEntries.any((e) => e.key == _hostFilter)))
+        ? _hostFilter
+        : 'all';
     final filtered = ctrl.filterAndSortSessions(
       query: q,
       statusFilter: _statusFilter,
+      hostFilter: effectiveHostFilter,
     );
-    final workingCount = ctrl.sessions.where((s) => s.status == 'working').length;
-    final pinnedCount = ctrl.sessions.where((s) => ctrl.isSessionPinned(s.id)).length;
+    final hostScoped = effectiveHostFilter == 'all'
+        ? ctrl.sessions
+        : ctrl.sessions.where((s) {
+            if (effectiveHostFilter == 'local') return !s.isRemotePeer;
+            return s.isRemotePeer && s.hostId == effectiveHostFilter;
+          }).toList();
+    final inboxCount = hostScoped.where(ctrl.isInboxSession).length;
+    final workingCount = hostScoped.where((s) => s.status == 'working').length;
+    final questionCount = hostScoped.where(ctrl.hasPendingQuestionFor).length;
+    final approvalCount = hostScoped.where((s) => ctrl.hasPendingApprovalFor(s.id)).length;
+    final errorCount = hostScoped.where((s) => s.status == 'error').length;
+    final pinnedCount = hostScoped.where((s) => ctrl.isSessionPinned(s.id)).length;
     final wsNames = _collectWorkspaceNames(ctrl);
     final isOffline = ctrl.phase != ConnectionPhase.connected;
     final cleanHost = TelemetryFormatters.cleanMachineName(ctrl.activeMachine?.machineName ?? 'ПК');
     final hasConnError = ctrl.lastError != null && ctrl.lastError!.isNotEmpty;
     final inTest = isFlutterTestRuntime;
+    final isDefaultFilter = q.isEmpty &&
+        _statusFilter == 'all' &&
+        effectiveHostFilter == 'all' &&
+        ctrl.selectedWorkspaceFilter.isEmpty;
 
     return Column(
       children: [
@@ -310,74 +382,180 @@ class _SessionsViewState extends State<SessionsView> {
           ),
         ),
 
-        // Status & Workspace Filter Chips (#20 & #21)
-        if (ctrl.sessions.isNotEmpty || wsNames.isNotEmpty)
+        // Host Filter Chips (multi-host inbox #9)
+        if (hostEntries.isNotEmpty)
           SizedBox(
             height: 36,
-            child: ListView(
+            child: ListView.separated(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
-              children: [
-                _FilterChipPill(
-                  label: 'Все (${ctrl.sessions.length})',
-                  active: _statusFilter == 'all' && ctrl.selectedWorkspaceFilter.isEmpty,
+              itemCount: hostEntries.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 6),
+              itemBuilder: (_, idx) {
+                final entry = hostEntries[idx];
+                final hasAttention = entry.attention > 0;
+                final chipLabel = hasAttention ? '${entry.label} (${entry.attention})' : entry.label;
+                return _FilterChipPill(
+                  icon: entry.key == 'all'
+                      ? Icons.hub_outlined
+                      : (entry.key == 'local' ? Icons.laptop_mac_rounded : Icons.lan_rounded),
+                  iconColor: entry.key == 'all'
+                      ? TelemetryColors.accentBright
+                      : (entry.key == 'local' ? TelemetryColors.cyan : TelemetryColors.live),
+                  dotColor: entry.key == 'all'
+                      ? null
+                      : (entry.online ? TelemetryColors.live : TelemetryColors.textDim),
+                  label: chipLabel,
+                  attentionHighlight: hasAttention,
+                  active: effectiveHostFilter == entry.key,
                   onTap: () {
                     HapticFeedback.selectionClick();
-                    setState(() => _statusFilter = 'all');
-                    ctrl.setWorkspaceFilter('');
+                    setState(() {
+                      _hostFilter =
+                          (effectiveHostFilter == entry.key && entry.key != 'all')
+                              ? 'all'
+                              : entry.key;
+                    });
                   },
-                ),
-                if (workingCount > 0 || _statusFilter == 'working')
-                  Padding(
-                    padding: const EdgeInsets.only(left: 6),
-                    child: _FilterChipPill(
-                      icon: Icons.bolt_rounded,
-                      iconColor: TelemetryColors.live,
-                      label: 'В работе ($workingCount)',
-                      active: _statusFilter == 'working',
+                );
+              },
+            ),
+          ),
+
+        // Status / Inbox Filter Chips (#9)
+        if (ctrl.sessions.isNotEmpty ||
+            wsNames.isNotEmpty ||
+            _statusFilter != 'all' ||
+            effectiveHostFilter != 'all')
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _FilterChipPill(
+                    label: 'Все (${hostScoped.length})',
+                    active: _statusFilter == 'all' && ctrl.selectedWorkspaceFilter.isEmpty,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _statusFilter = 'all';
+                        _hostFilter = 'all';
+                      });
+                      ctrl.setWorkspaceFilter('');
+                    },
+                  ),
+                  _FilterChipPill(
+                    icon: Icons.inbox_rounded,
+                    iconColor: inboxCount > 0 ? TelemetryColors.warn : TelemetryColors.textSecondary,
+                    label: 'Входящие ($inboxCount)',
+                    attentionHighlight: inboxCount > 0,
+                    active: _statusFilter == 'inbox',
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _statusFilter = _statusFilter == 'inbox' ? 'all' : 'inbox';
+                      });
+                    },
+                  ),
+                  _FilterChipPill(
+                    icon: Icons.bolt_rounded,
+                    iconColor: TelemetryColors.live,
+                    label: 'В работе ($workingCount)',
+                    active: _statusFilter == 'working',
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _statusFilter = _statusFilter == 'working' ? 'all' : 'working';
+                      });
+                    },
+                  ),
+                  if (questionCount > 0 || _statusFilter == 'ask_question')
+                    _FilterChipPill(
+                      icon: Icons.quiz_outlined,
+                      iconColor: TelemetryColors.cyan,
+                      label: 'Вопросы ($questionCount)',
+                      active: _statusFilter == 'ask_question',
                       onTap: () {
                         HapticFeedback.selectionClick();
                         setState(() {
-                          _statusFilter = _statusFilter == 'working' ? 'all' : 'working';
+                          _statusFilter = _statusFilter == 'ask_question' ? 'all' : 'ask_question';
                         });
                       },
                     ),
-                  ),
-                if (pinnedCount > 0 || _statusFilter == 'pinned')
-                  Padding(
-                    padding: const EdgeInsets.only(left: 6),
-                    child: _FilterChipPill(
-                      icon: Icons.push_pin_rounded,
+                  if (approvalCount > 0 || _statusFilter == 'approval')
+                    _FilterChipPill(
+                      icon: Icons.verified_user_outlined,
                       iconColor: TelemetryColors.warn,
-                      label: 'Закреплённые ($pinnedCount)',
-                      active: _statusFilter == 'pinned',
+                      label: 'Апрувы ($approvalCount)',
+                      attentionHighlight: approvalCount > 0,
+                      active: _statusFilter == 'approval',
                       onTap: () {
                         HapticFeedback.selectionClick();
                         setState(() {
-                          _statusFilter = _statusFilter == 'pinned' ? 'all' : 'pinned';
+                          _statusFilter = _statusFilter == 'approval' ? 'all' : 'approval';
                         });
                       },
                     ),
+                  if (errorCount > 0 || _statusFilter == 'error')
+                    _FilterChipPill(
+                      icon: Icons.error_outline_rounded,
+                      iconColor: TelemetryColors.danger,
+                      label: 'Ошибки ($errorCount)',
+                      active: _statusFilter == 'error',
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() {
+                          _statusFilter = _statusFilter == 'error' ? 'all' : 'error';
+                        });
+                      },
+                    ),
+                  _FilterChipPill(
+                    icon: Icons.push_pin_rounded,
+                    iconColor: TelemetryColors.warn,
+                    label: 'Закреплённые ($pinnedCount)',
+                    active: _statusFilter == 'pinned',
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _statusFilter = _statusFilter == 'pinned' ? 'all' : 'pinned';
+                      });
+                    },
                   ),
-                for (final wsName in wsNames)
+                ],
+              ),
+            ),
+          ),
+
+        // Workspace Filter & Quick Actions Row (#20 & #21)
+        if (ctrl.sessions.isNotEmpty || wsNames.isNotEmpty)
+          SizedBox(
+            height: 34,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              children: [
+                for (var i = 0; i < wsNames.length; i++)
                   Padding(
-                    padding: const EdgeInsets.only(left: 6),
+                    padding: EdgeInsets.only(left: i == 0 ? 0 : 6),
                     child: _FilterChipPill(
                       icon: Icons.folder_outlined,
                       iconColor: TelemetryColors.cyan,
-                      label: wsName,
+                      label: wsNames[i],
                       active: ctrl.selectedWorkspaceFilter.toLowerCase() ==
-                          wsName.toLowerCase(),
+                          wsNames[i].toLowerCase(),
                       onTap: () {
                         HapticFeedback.selectionClick();
                         final already = ctrl.selectedWorkspaceFilter.toLowerCase() ==
-                            wsName.toLowerCase();
-                        ctrl.setWorkspaceFilter(already ? '' : wsName);
+                            wsNames[i].toLowerCase();
+                        ctrl.setWorkspaceFilter(already ? '' : wsNames[i]);
                       },
                     ),
                   ),
                 Padding(
-                  padding: const EdgeInsets.only(left: 6),
+                  padding: EdgeInsets.only(left: wsNames.isEmpty ? 0 : 6),
                   child: _FilterChipPill(
                     icon: Icons.schedule_rounded,
                     iconColor: TelemetryColors.cyan,
@@ -433,11 +611,7 @@ class _SessionsViewState extends State<SessionsView> {
                     physics: const AlwaysScrollableScrollPhysics(),
                     children: [
                       SizedBox(height: MediaQuery.of(context).size.height * 0.16),
-                      if (q.isEmpty &&
-                          _statusFilter == 'all' &&
-                          ctrl.selectedWorkspaceFilter.isEmpty &&
-                          hasConnError &&
-                          isOffline) ...[
+                      if (isDefaultFilter && hasConnError && isOffline) ...[
                         const Icon(
                           Icons.cloud_off_rounded,
                           size: 42,
@@ -482,10 +656,7 @@ class _SessionsViewState extends State<SessionsView> {
                             ),
                           ],
                         ),
-                      ] else if (q.isEmpty &&
-                          _statusFilter == 'all' &&
-                          ctrl.selectedWorkspaceFilter.isEmpty &&
-                          (isOffline || ctrl.loadingSessions)) ...[
+                      ] else if (isDefaultFilter && (isOffline || ctrl.loadingSessions)) ...[
                         Center(
                           child: SizedBox(
                             width: 30,
@@ -518,7 +689,7 @@ class _SessionsViewState extends State<SessionsView> {
                         ),
                       ] else ...[
                         Icon(
-                          q.isEmpty && _statusFilter == 'all' && ctrl.selectedWorkspaceFilter.isEmpty
+                          isDefaultFilter
                               ? Icons.auto_awesome_mosaic_outlined
                               : Icons.search_off_rounded,
                           size: 42,
@@ -526,7 +697,7 @@ class _SessionsViewState extends State<SessionsView> {
                         ),
                         const SizedBox(height: 14),
                         Text(
-                          q.isEmpty && _statusFilter == 'all' && ctrl.selectedWorkspaceFilter.isEmpty
+                          isDefaultFilter
                               ? 'Сессий пока нет'
                               : (q.isNotEmpty
                                   ? 'По запросу «$_query» ничего не найдено'
@@ -542,7 +713,7 @@ class _SessionsViewState extends State<SessionsView> {
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 40),
                           child: Text(
-                            q.isEmpty && _statusFilter == 'all' && ctrl.selectedWorkspaceFilter.isEmpty
+                            isDefaultFilter
                                 ? 'Нажмите «Новый», чтобы запустить новую задачу Antigravity с телефона.'
                                 : 'Попробуйте сбросить фильтры или изменить поисковый запрос.',
                             textAlign: TextAlign.center,
@@ -566,6 +737,8 @@ class _SessionsViewState extends State<SessionsView> {
                             : '',
                         isSelected: sess.id == ctrl.activeConversationId,
                         isPinned: ctrl.isSessionPinned(sess.id),
+                        hasPendingApproval: ctrl.hasPendingApprovalFor(sess.id),
+                        hasPendingQuestion: ctrl.hasPendingQuestionFor(sess),
                         showCachedBadge: isOffline && ctrl.isSessionCached(sess.id),
                         onTogglePin: () {
                           HapticFeedback.selectionClick();
@@ -595,24 +768,36 @@ class _SessionsViewState extends State<SessionsView> {
 class _FilterChipPill extends StatelessWidget {
   final IconData? icon;
   final Color? iconColor;
+  final Color? dotColor;
   final String label;
+  final bool attentionHighlight;
   final bool active;
   final VoidCallback onTap;
 
   const _FilterChipPill({
     this.icon,
     this.iconColor,
+    this.dotColor,
     required this.label,
+    this.attentionHighlight = false,
     required this.active,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
+    final bgColor = active
+        ? TelemetryColors.accent.withValues(alpha: 0.18)
+        : attentionHighlight
+            ? TelemetryColors.warn.withValues(alpha: 0.10)
+            : TelemetryColors.bgPanel;
+    final borderColor = active
+        ? TelemetryColors.accent.withValues(alpha: 0.6)
+        : attentionHighlight
+            ? TelemetryColors.warn.withValues(alpha: 0.42)
+            : TelemetryColors.border;
     return Material(
-      color: active
-          ? TelemetryColors.accent.withValues(alpha: 0.18)
-          : TelemetryColors.bgPanel,
+      color: bgColor,
       borderRadius: BorderRadius.circular(99),
       child: InkWell(
         borderRadius: BorderRadius.circular(99),
@@ -621,16 +806,22 @@ class _FilterChipPill extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(99),
-            border: Border.all(
-              color: active
-                  ? TelemetryColors.accent.withValues(alpha: 0.6)
-                  : TelemetryColors.border,
-            ),
+            border: Border.all(color: borderColor),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (icon != null) ...[
+              if (dotColor != null) ...[
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: dotColor,
+                  ),
+                ),
+                const SizedBox(width: 5),
+              ] else if (icon != null) ...[
                 Icon(
                   icon,
                   size: 13,
@@ -643,7 +834,9 @@ class _FilterChipPill extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 11.5,
                   fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                  color: active ? TelemetryColors.textPrimary : TelemetryColors.textSecondary,
+                  color: active
+                      ? TelemetryColors.textPrimary
+                      : (attentionHighlight ? TelemetryColors.warn : TelemetryColors.textSecondary),
                 ),
               ),
             ],
@@ -659,6 +852,8 @@ class _SessionTile extends StatelessWidget {
   final String modelLabel;
   final bool isSelected;
   final bool isPinned;
+  final bool hasPendingApproval;
+  final bool hasPendingQuestion;
   final bool showCachedBadge;
   final VoidCallback onTogglePin;
   final VoidCallback? onStop;
@@ -670,6 +865,8 @@ class _SessionTile extends StatelessWidget {
     this.modelLabel = '',
     required this.isSelected,
     required this.isPinned,
+    this.hasPendingApproval = false,
+    this.hasPendingQuestion = false,
     required this.showCachedBadge,
     required this.onTogglePin,
     this.onStop,
@@ -681,11 +878,14 @@ class _SessionTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final isWorking = session.status == 'working';
     final isError = session.status == 'error';
-    final statusColor = isWorking
-        ? TelemetryColors.live
+    final effectiveQuestion = hasPendingQuestion || session.hasPendingQuestion;
+    final statusColor = hasPendingApproval
+        ? TelemetryColors.warn
         : isError
             ? TelemetryColors.danger
-            : (session.hasPendingQuestion ? TelemetryColors.cyan : TelemetryColors.textDim);
+            : (effectiveQuestion
+                ? TelemetryColors.cyan
+                : (isWorking ? TelemetryColors.live : TelemetryColors.textDim));
 
     final timeStr = TelemetryFormatters.relativeTime(session.updatedAtMs);
     final activityStr = TelemetryFormatters.cleanActivity(session.lastActivity);
@@ -705,9 +905,11 @@ class _SessionTile extends StatelessWidget {
             border: Border.all(
               color: isSelected
                   ? TelemetryColors.accent.withValues(alpha: 0.65)
-                  : isPinned
-                      ? TelemetryColors.warn.withValues(alpha: 0.35)
-                      : TelemetryColors.border,
+                  : hasPendingApproval
+                      ? TelemetryColors.warn.withValues(alpha: 0.45)
+                      : isPinned
+                          ? TelemetryColors.warn.withValues(alpha: 0.35)
+                          : TelemetryColors.border,
               width: isSelected ? 1.2 : 1.0,
             ),
           ),
@@ -863,7 +1065,14 @@ class _SessionTile extends StatelessWidget {
                         icon: Icons.data_usage_rounded,
                         label: '${(session.tokens!.contextTokens / 1000).round()}k tok',
                       ),
-                    if (session.hasPendingQuestion)
+                    if (hasPendingApproval)
+                      const _MetaPill(
+                        icon: Icons.verified_user_outlined,
+                        label: 'Approval',
+                        accent: TelemetryColors.warn,
+                        highlighted: true,
+                      ),
+                    if (effectiveQuestion)
                       const _MetaPill(
                         icon: Icons.quiz_outlined,
                         label: 'Ждёт ответа',
@@ -890,8 +1099,14 @@ class _MetaPill extends StatelessWidget {
   final IconData icon;
   final String label;
   final Color? accent;
+  final bool highlighted;
 
-  const _MetaPill({required this.icon, required this.label, this.accent});
+  const _MetaPill({
+    required this.icon,
+    required this.label,
+    this.accent,
+    this.highlighted = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -899,9 +1114,13 @@ class _MetaPill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
       decoration: BoxDecoration(
-        color: TelemetryColors.bgCanvas.withValues(alpha: 0.65),
+        color: highlighted
+            ? c.withValues(alpha: 0.14)
+            : TelemetryColors.bgCanvas.withValues(alpha: 0.65),
         borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: TelemetryColors.border),
+        border: Border.all(
+          color: highlighted ? c.withValues(alpha: 0.45) : TelemetryColors.border,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,

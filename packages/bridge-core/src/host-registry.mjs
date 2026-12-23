@@ -6,25 +6,22 @@
  * exposing internal LS ports or CSRF tokens over the network.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  readJsonFileSafe,
+  setCappedMap,
+  uriToFsPath,
+  writeJsonFile,
+} from './internal-helpers.mjs';
+
+export { uriToFsPath };
 
 export const HOST_TTL_MS = 24 * 60 * 60 * 1000; // 24h max retention for persisted LS endpoints
 const OPEN_WORKSPACE_TTL_MS = HOST_TTL_MS;
 const MAX_TRACKED_CONVERSATIONS = 500;
 const DAEMON_REFRESH_THROTTLE_MS = 2500;
-
-function setCappedMap(map, key, value, max = MAX_TRACKED_CONVERSATIONS) {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= max) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, value);
-}
 
 export function isUserWorkspacePath(rawPath) {
   if (!rawPath || typeof rawPath !== 'string' || !rawPath.trim()) return false;
@@ -98,19 +95,6 @@ function defaultInspectProcessArgs(pid) {
   }
 }
 
-export function uriToFsPath(uriOrPath) {
-  if (!uriOrPath || typeof uriOrPath !== 'string') return '';
-  const trimmed = uriOrPath.trim();
-  if (trimmed.startsWith('file://')) {
-    try {
-      return fileURLToPath(trimmed);
-    } catch {
-      return '';
-    }
-  }
-  return trimmed;
-}
-
 export class HostRegistry {
   /** @type {Map<string, { lsAddress: string, csrfToken: string, agentApiExe: string, projectId: string, appName: string, workspacePaths: string[], updatedAt: number }>} */
   #conversationHosts = new Map();
@@ -167,9 +151,9 @@ export class HostRegistry {
   }
 
   load() {
-    if (!this.#hostsFile || !existsSync(this.#hostsFile)) return;
+    const parsed = readJsonFileSafe(this.#hostsFile, null);
+    if (!parsed) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.#hostsFile, 'utf-8'));
       const cutoff = Date.now() - HOST_TTL_MS;
       if (Array.isArray(parsed?.hosts)) {
         for (const h of parsed.hosts) {
@@ -211,14 +195,14 @@ export class HostRegistry {
           const canon = typeof lsAddr === 'string' ? canonicalizeLoopbackAddress(lsAddr) : '';
           const host = canon ? this.#knownHosts.get(canon) : null;
           if (convId && host) {
-            setCappedMap(this.#conversationHosts, convId, host);
+            setCappedMap(this.#conversationHosts, convId, host, MAX_TRACKED_CONVERSATIONS);
           }
         }
       }
       if (parsed?.verifiedProjectIds && typeof parsed.verifiedProjectIds === 'object') {
         for (const [convId, pid] of Object.entries(parsed.verifiedProjectIds)) {
           if (convId && typeof pid === 'string' && pid) {
-            setCappedMap(this.#verifiedProjectIds, convId, pid);
+            setCappedMap(this.#verifiedProjectIds, convId, pid, MAX_TRACKED_CONVERSATIONS);
           }
         }
       }
@@ -228,7 +212,6 @@ export class HostRegistry {
   save() {
     if (!this.#hostsFile) return;
     try {
-      mkdirSync(dirname(this.#hostsFile), { recursive: true });
       const conversations = {};
       for (const [convId, host] of this.#conversationHosts.entries()) {
         if (host?.lsAddress && this.#knownHosts.has(host.lsAddress)) {
@@ -236,18 +219,14 @@ export class HostRegistry {
         }
       }
       const verifiedProjectIds = Object.fromEntries(this.#verifiedProjectIds.entries());
-      writeFileSync(
+      writeJsonFile(
         this.#hostsFile,
-        JSON.stringify(
-          {
-            updatedAt: Date.now(),
-            hosts: [...this.#knownHosts.values()],
-            conversations,
-            verifiedProjectIds,
-          },
-          null,
-          2,
-        ),
+        {
+          updatedAt: Date.now(),
+          hosts: [...this.#knownHosts.values()],
+          conversations,
+          verifiedProjectIds,
+        },
         { mode: 0o600 },
       );
     } catch {}
@@ -310,12 +289,8 @@ export class HostRegistry {
       }
 
       for (const file of files) {
-        let hub;
-        try {
-          hub = JSON.parse(readFileSync(join(daemonDir, file), 'utf-8'));
-        } catch {
-          continue;
-        }
+        const hub = readJsonFileSafe(join(daemonDir, file), null);
+        if (!hub) continue;
         const pid = Number(hub?.pid) || 0;
         const httpPort = Number(hub?.httpPort) || 0;
         const csrfToken = typeof hub?.csrfToken === 'string' ? hub.csrfToken.trim() : '';
@@ -432,7 +407,12 @@ export class HostRegistry {
     if (!conversationId || !canon || !this.#knownHosts.has(canon)) {
       return false;
     }
-    setCappedMap(this.#conversationHosts, conversationId, this.#knownHosts.get(canon) || host);
+    setCappedMap(
+      this.#conversationHosts,
+      conversationId,
+      this.#knownHosts.get(canon) || host,
+      MAX_TRACKED_CONVERSATIONS,
+    );
     return true;
   }
 
@@ -443,7 +423,7 @@ export class HostRegistry {
   setVerifiedProjectId(conversationId, projectId, { persist = true } = {}) {
     if (!conversationId) return;
     if (projectId) {
-      setCappedMap(this.#verifiedProjectIds, conversationId, projectId);
+      setCappedMap(this.#verifiedProjectIds, conversationId, projectId, MAX_TRACKED_CONVERSATIONS);
     } else {
       this.#verifiedProjectIds.delete(conversationId);
     }
@@ -516,7 +496,7 @@ export class HostRegistry {
       };
       this.#knownHosts.set(record.lsAddress, record);
       if (convId) {
-        setCappedMap(this.#conversationHosts, convId, record);
+        setCappedMap(this.#conversationHosts, convId, record, MAX_TRACKED_CONVERSATIONS);
       }
       this.save();
       return true;

@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/remote_models.dart';
 import '../theme/telemetry_theme.dart';
+import '../utils/media_and_formatters.dart';
 import 'lan_discovery_service.dart';
 import 'offline_cache_service.dart';
 import 'rpc_transport.dart';
@@ -29,10 +30,6 @@ class BridgeController extends ChangeNotifier {
   static const int _maxTerminalHistory = 15;
   static const MethodChannel _androidChannel = MethodChannel('dev.antigravity.remote/android');
   static const List<String> validApprovalModes = ['ask-mobile', 'auto-safe', 'observe', 'turbo'];
-  static final RegExp _imageExtRe = RegExp(
-    r'\.(png|jpe?g|webp|gif|heic|heif|bmp|svg)$',
-    caseSensitive: false,
-  );
 
   http.Client _httpClient;
   final bool _ownsHttpClient;
@@ -78,6 +75,7 @@ class BridgeController extends ChangeNotifier {
   int? get latencyMs => latencyNotifier.value;
   set latencyMs(int? value) => latencyNotifier.value = value;
   String? lastError;
+  String? statusNotice;
 
   List<DiscoveredLanBridge> discoveredBridges = [];
   bool scanningLan = false;
@@ -124,6 +122,7 @@ class BridgeController extends ChangeNotifier {
 
   HostTelemetryInfo? hostTelemetry;
   bool loadingTelemetry = false;
+  BridgeMetricsInfo? bridgeMetrics;
 
   AgentEnvironmentInfo? agentEnvironment;
   bool loadingEnvironment = false;
@@ -167,6 +166,12 @@ class BridgeController extends ChangeNotifier {
   void clearError() {
     if (lastError == null) return;
     lastError = null;
+    _emitChange();
+  }
+
+  void clearStatusNotice() {
+    if (statusNotice == null) return;
+    statusNotice = null;
     _emitChange();
   }
 
@@ -230,10 +235,17 @@ class BridgeController extends ChangeNotifier {
   final Map<String, List<Completer<String?>>> _artifactWaiters = {};
   final Map<String, Completer<Map<String, dynamic>?>> _uploadWaiters = {};
   final Map<String, Completer<Map<String, dynamic>?>> _imageWaiters = {};
+  final Map<String, Completer<Map<String, dynamic>?>> _peerUpdateWaiters = {};
+  final Map<String, Completer<Map<String, dynamic>?>> _handoffWaiters = {};
+  final Map<String, Completer<Map<String, dynamic>?>> _fileReadWaiters = {};
   final Map<String, Uint8List> _imageMemoryCache = <String, Uint8List>{};
   final Map<String, Future<Uint8List?>> _imageInFlight = {};
   final Set<String> _subagentDetailReqIds = {};
   final List<PendingOutboundPrompt> _pendingPrompts = [];
+  final Map<String, String> _draftsBySession = <String, String>{};
+  final Set<String> _dirtyDraftKeys = <String>{};
+  final Map<String, Timer> _draftDebounceTimers = <String, Timer>{};
+  String _hydratedPendingMachineId = '';
   int _nextOptimisticSeq = AgentStep.optimisticStepIndex;
   final Map<int, int> _optimisticBaselineSeq = <int, int>{};
   final Map<String, int> _stoppedSessionStepCounts = {};
@@ -479,6 +491,93 @@ class BridgeController extends ChangeNotifier {
   bool isSessionPinned(String id) => pinnedSessionIds.contains(id);
   bool isSessionCached(String id) => _cache.hasCachedDetailSync(id);
 
+  bool get isShowingOfflineCache =>
+      phase != ConnectionPhase.connected &&
+      (sessions.isNotEmpty || activeSteps.isNotEmpty);
+
+  String draftForSession(String sessionKey) => _draftsBySession[sessionKey] ?? '';
+
+  void setDraftForSession(String sessionKey, String text, {bool immediate = false}) {
+    if (text.trim().isEmpty) {
+      _draftsBySession.remove(sessionKey);
+    } else {
+      _draftsBySession[sessionKey] = text;
+    }
+    _dirtyDraftKeys.add(sessionKey);
+    _draftDebounceTimers.remove(sessionKey)?.cancel();
+    final machineId = activeMachine?.machineId ?? '';
+    if (immediate) {
+      if (machineId.isNotEmpty) {
+        unawaited(_cache.saveDraft(machineId, sessionKey, text));
+      }
+      return;
+    }
+    _draftDebounceTimers[sessionKey] = Timer(const Duration(milliseconds: 400), () {
+      _draftDebounceTimers.remove(sessionKey);
+      if (_disposed) return;
+      final curMachineId = activeMachine?.machineId ?? '';
+      if (curMachineId.isNotEmpty && curMachineId == machineId) {
+        unawaited(_cache.saveDraft(curMachineId, sessionKey, _draftsBySession[sessionKey] ?? ''));
+      }
+    });
+  }
+
+  void flushDraftNow(String sessionKey) {
+    final timer = _draftDebounceTimers.remove(sessionKey);
+    final hadPending = timer != null;
+    timer?.cancel();
+    if (!hadPending && !_dirtyDraftKeys.contains(sessionKey)) return;
+    final machineId = activeMachine?.machineId ?? '';
+    if (machineId.isNotEmpty) {
+      unawaited(_cache.saveDraft(machineId, sessionKey, _draftsBySession[sessionKey] ?? ''));
+    }
+  }
+
+  void _flushAndClearDraftMemory() {
+    final machineId = activeMachine?.machineId ?? '';
+    if (machineId.isNotEmpty) {
+      for (final key in _draftDebounceTimers.keys.toList()) {
+        _draftDebounceTimers.remove(key)?.cancel();
+        unawaited(_cache.saveDraft(machineId, key, _draftsBySession[key] ?? ''));
+      }
+    } else {
+      for (final timer in _draftDebounceTimers.values) {
+        timer.cancel();
+      }
+      _draftDebounceTimers.clear();
+    }
+    _draftsBySession.clear();
+    _dirtyDraftKeys.clear();
+  }
+
+  void _persistPendingPrompts() {
+    final machineId = activeMachine?.machineId ?? '';
+    if (machineId.isEmpty || _hydratedPendingMachineId != machineId) return;
+    final snapshot = List<PendingOutboundPrompt>.from(_pendingPrompts);
+    unawaited(_cache.savePendingPrompts(machineId, snapshot));
+  }
+
+  Future<void> _hydrateDraftsForMachine(String machineId, int epoch) async {
+    try {
+      final loaded = await _cache
+          .loadDrafts(machineId)
+          .timeout(const Duration(milliseconds: 600));
+      if (epoch != _connectEpoch || _manualDisconnect || _disposed) return;
+      if (activeMachine?.machineId != machineId || loaded.isEmpty) return;
+      var changed = false;
+      for (final entry in loaded.entries) {
+        if (_dirtyDraftKeys.contains(entry.key)) continue;
+        if (_draftsBySession[entry.key] != entry.value) {
+          _draftsBySession[entry.key] = entry.value;
+          changed = true;
+        }
+      }
+      if (changed) {
+        _emitChange();
+      }
+    } catch (_) {}
+  }
+
   Future<void> togglePinSession(String id) async {
     if (id.isEmpty) return;
     if (pinnedSessionIds.contains(id)) {
@@ -496,13 +595,93 @@ class BridgeController extends ChangeNotifier {
     _emitChange();
   }
 
-  List<SessionSummary> filterAndSortSessions({String query = '', String statusFilter = 'all'}) {
+  bool _isScopedConversationId(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty || s == 'global') return false;
+    if (s.startsWith('peer:') && s.endsWith(':global')) return false;
+    return true;
+  }
+
+  bool hasPendingApprovalFor(String sessionId) {
+    final target = sessionId.trim();
+    if (!_isScopedConversationId(target)) return false;
+    return pendingApprovals.any((a) {
+      final cid = a.conversationId.trim();
+      return _isScopedConversationId(cid) && cid == target;
+    });
+  }
+
+  bool hasPendingQuestionFor(SessionSummary session) {
+    if (session.hasPendingQuestion) return true;
+    final target = session.id.trim();
+    if (!_isScopedConversationId(target)) return false;
+    return pendingQuestions.any((q) {
+      final cid = q.conversationId.trim();
+      return _isScopedConversationId(cid) && cid == target;
+    });
+  }
+
+  bool isInboxSession(SessionSummary s) =>
+      hasPendingApprovalFor(s.id) ||
+      hasPendingQuestionFor(s) ||
+      s.status == 'error' ||
+      s.status == 'working';
+
+  int get inboxCount => sessions.where(isInboxSession).length;
+
+  int countAttentionForHost(String hostKey) {
+    final key = hostKey.trim();
+    if (key.isEmpty || key == 'all') return inboxCount;
+    return sessions.where((s) {
+      final matchesHost = key == 'local'
+          ? !s.isRemotePeer
+          : (s.isRemotePeer && s.hostId == key);
+      return matchesHost && isInboxSession(s);
+    }).length;
+  }
+
+  List<SessionSummary> filterAndSortSessions({
+    String query = '',
+    String workspaceFilter = 'all',
+    String statusFilter = 'all', // 'all' | 'inbox' | 'working' | 'ask_question' | 'approval' | 'error' | 'pinned'
+    String hostFilter = 'all',   // 'all' | 'local' | <peerId>
+  }) {
     final q = query.trim().toLowerCase();
-    final wsFilter = selectedWorkspaceFilter.trim().toLowerCase();
+    final rawWs = workspaceFilter.trim();
+    final wsFilter = (rawWs.isNotEmpty && rawWs.toLowerCase() != 'all')
+        ? rawWs.toLowerCase()
+        : selectedWorkspaceFilter.trim().toLowerCase();
+    final hFilter = hostFilter.trim();
+    final stFilter = statusFilter.trim();
 
     final list = sessions.where((s) {
-      if (statusFilter == 'working' && s.status != 'working') return false;
-      if (statusFilter == 'pinned' && !pinnedSessionIds.contains(s.id)) return false;
+      if (hFilter.isNotEmpty && hFilter != 'all') {
+        if (hFilter == 'local') {
+          if (s.isRemotePeer) return false;
+        } else {
+          if (!s.isRemotePeer || s.hostId != hFilter) return false;
+        }
+      }
+      switch (stFilter) {
+        case 'inbox':
+          if (!isInboxSession(s)) return false;
+          break;
+        case 'working':
+          if (s.status != 'working') return false;
+          break;
+        case 'ask_question':
+          if (!hasPendingQuestionFor(s)) return false;
+          break;
+        case 'approval':
+          if (!hasPendingApprovalFor(s.id)) return false;
+          break;
+        case 'error':
+          if (s.status != 'error') return false;
+          break;
+        case 'pinned':
+          if (!pinnedSessionIds.contains(s.id)) return false;
+          break;
+      }
       if (wsFilter.isNotEmpty) {
         final sWsName = s.workspaceName.toLowerCase();
         final sWsHint = s.workspaceHint.toLowerCase();
@@ -519,7 +698,19 @@ class BridgeController extends ChangeNotifier {
       return _cache.getCachedSearchText(s.id).contains(q);
     }).toList();
 
+    int inboxPriority(SessionSummary s) {
+      if (hasPendingApprovalFor(s.id) || hasPendingQuestionFor(s)) return 0;
+      if (s.status == 'error') return 1;
+      if (s.status == 'working') return 2;
+      return 3;
+    }
+
     list.sort((a, b) {
+      if (stFilter == 'inbox') {
+        final pDiff = inboxPriority(a).compareTo(inboxPriority(b));
+        if (pDiff != 0) return pDiff;
+        return b.updatedAtMs.compareTo(a.updatedAtMs);
+      }
       final aPinned = pinnedSessionIds.contains(a.id);
       final bPinned = pinnedSessionIds.contains(b.id);
       if (aPinned != bPinned) return aPinned ? -1 : 1;
@@ -807,6 +998,43 @@ class BridgeController extends ChangeNotifier {
     _emitChange();
 
     try {
+      if (currentMachine.machineId.isNotEmpty) {
+        unawaited(_hydrateDraftsForMachine(currentMachine.machineId, epoch));
+        if (_hydratedPendingMachineId != currentMachine.machineId) {
+          try {
+            final persistedPending = await _cache
+                .loadPendingPrompts(currentMachine.machineId)
+                .timeout(const Duration(milliseconds: 600));
+            if (epoch != _connectEpoch || _manualDisconnect || _disposed) return;
+            final hadPreHydrationItems = _pendingPrompts.isNotEmpty;
+            final restored = <PendingOutboundPrompt>[];
+            if (persistedPending.isNotEmpty) {
+              final existingReqIds = _pendingPrompts.map((p) => p.reqId).toSet();
+              for (final item in persistedPending) {
+                if (item.reqId.isEmpty || existingReqIds.contains(item.reqId)) continue;
+                if (item.machineId.isNotEmpty && item.machineId != currentMachine.machineId) {
+                  continue;
+                }
+                existingReqIds.add(item.reqId);
+                restored.add(item);
+              }
+              if (restored.isNotEmpty) {
+                _pendingPrompts.insertAll(0, restored);
+              }
+            }
+            _hydratedPendingMachineId = currentMachine.machineId;
+            if (hadPreHydrationItems) {
+              _persistPendingPrompts();
+            }
+            if (restored.isNotEmpty) {
+              _emitChange();
+            }
+          } catch (_) {
+            if (epoch != _connectEpoch || _manualDisconnect || _disposed) return;
+          }
+        }
+      }
+
       if (sessions.isEmpty && currentMachine.machineId.isNotEmpty) {
         try {
           final cached = await _cache
@@ -991,6 +1219,9 @@ class BridgeController extends ChangeNotifier {
     if (_disposed || _appInBackground) return;
     _appInBackground = true;
     _lastPausedAtMs = DateTime.now().millisecondsSinceEpoch;
+    for (final k in _draftDebounceTimers.keys.toList()) {
+      flushDraftNow(k);
+    }
     ++_connectEpoch;
     _pingTimer?.cancel();
     _pingTimer = null;
@@ -1124,6 +1355,8 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _resetMachineSessionState() {
+    _flushAndClearDraftMemory();
+    _hydratedPendingMachineId = '';
     _clearPendingPrompts();
     _optimisticBaselineSeq.clear();
     _nextOptimisticSeq = AgentStep.optimisticStepIndex;
@@ -1157,6 +1390,8 @@ class BridgeController extends ChangeNotifier {
     loadingOlderSteps = false;
     loadingSessionDetail = false;
     latencyNotifier.value = null;
+    bridgeMetrics = null;
+    statusNotice = null;
     pendingApprovals = [];
     pendingQuestions = [];
     pendingChanges = [];
@@ -1208,6 +1443,9 @@ class BridgeController extends ChangeNotifier {
     _failPendingArtifactWaiters();
     _failPendingUploadWaiters();
     _failPendingImageWaiters();
+    _failPendingMapWaiters(_peerUpdateWaiters);
+    _failPendingMapWaiters(_handoffWaiters);
+    _failPendingMapWaiters(_fileReadWaiters);
     if (sub != null) {
       unawaited(
         sub
@@ -1251,10 +1489,14 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _failPendingImageWaiters() {
-    for (final c in _imageWaiters.values) {
+    _failPendingMapWaiters(_imageWaiters);
+  }
+
+  void _failPendingMapWaiters(Map<String, Completer<Map<String, dynamic>?>> waiters) {
+    for (final c in waiters.values) {
       if (!c.isCompleted) c.complete(null);
     }
-    _imageWaiters.clear();
+    waiters.clear();
   }
 
   void _sendPing({Duration? customWatchdogTimeout}) {
@@ -1348,6 +1590,7 @@ class BridgeController extends ChangeNotifier {
     _attemptWatchdogTimer?.cancel();
     _networkDebounceTimer?.cancel();
     _stopResetTimer?.cancel();
+    _flushAndClearDraftMemory();
     _clearPendingPrompts();
     _closeSocketOnly();
     hasActiveMachineNotifier.dispose();

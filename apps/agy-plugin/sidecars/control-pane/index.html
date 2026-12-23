@@ -23,10 +23,11 @@
         <span id="clientsBadge" class="pill-count">0 онлайн</span>
       </div>
     </header>
+    <div id="bridgeMetricsBar" class="metrics-strip hidden" aria-live="polite"></div>
 
     <!-- Primary Sidecar Mode Tabs -->
     <nav class="pane-tabs" role="tablist">
-      <button class="pane-tab active" data-pane-tab="cockpit">Чаты LAN</button>
+      <button class="pane-tab active" data-pane-tab="cockpit">Чаты LAN <span id="cockpitAttentionBadge" class="tab-badge badge-attention hidden">0</span></button>
       <button class="pane-tab" data-pane-tab="peers">LAN Машины <span id="peersTabCount" class="tab-badge">0</span></button>
       <button class="pane-tab" data-pane-tab="mobile">Телефон / QR</button>
     </nav>
@@ -61,6 +62,7 @@
           <div id="hostFilterBar" class="chip-scroll"></div>
           <button id="newRemoteChatBtn" class="btn-primary xs">+ Новый чат</button>
         </div>
+        <div id="statusFilterBar" class="status-filter-bar chip-scroll"></div>
         <div id="cockpitSessionsList" class="pane-scroll"></div>
       </div>
 
@@ -68,10 +70,15 @@
       <div id="cockpitChatView" class="cockpit-view hidden">
         <div class="chat-head-bar">
           <button id="backToSessionsBtn" class="btn-ghost xs" title="К списку чатов">←</button>
-          <div style="min-width:0;flex:1">
+          <div class="chat-head-title-wrap">
             <div id="activeChatTitle" class="chat-title">Чат</div>
             <div id="activeChatMeta" class="muted-small">Локально</div>
           </div>
+          <button id="activeChatCtxBtn" type="button" class="ctx-chip hidden" title="Контекст сессии">
+            <span id="activeChatCtxText">0 / 1M · 0%</span>
+            <span class="ctx-bar"><span id="activeChatCtxFill" class="ctx-bar-fill"></span></span>
+          </button>
+          <button id="handoffChatBtn" class="btn-ghost xs hidden" title="Перебросить контекст чата на другую машину">Перебросить…</button>
           <button id="toggleToolsDrawerBtn" class="btn-ghost xs" title="Git и Терминал на этой машине">Git / Sh</button>
           <button id="stopRemoteChatBtn" class="btn-danger-xs hidden">■ Стоп</button>
         </div>

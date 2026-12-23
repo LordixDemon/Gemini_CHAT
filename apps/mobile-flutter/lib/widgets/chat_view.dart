@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import '../utils/media_and_formatters.dart';
 import 'chat_composer.dart';
 import 'chat_header_bar.dart';
 import 'chat_live_cards.dart';
@@ -13,6 +14,7 @@ import 'chat_step_cards.dart';
 import 'model_picker_sheet.dart';
 import 'remote_image_view.dart';
 import 'sheet_chrome.dart';
+import 'workspace_file_viewer_sheet.dart';
 import 'workspace_picker_sheet.dart';
 
 export 'workspace_picker_sheet.dart' show showWorkspacePickerSheet;
@@ -41,8 +43,10 @@ class _AgentChatViewState extends State<AgentChatView> {
   final _promptCtrl = TextEditingController();
   final _chatSearchCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
-  final Map<String, String> _draftsBySession = {};
+  bool _suppressDraftListener = false;
+  bool _pendingDraftSyncScheduled = false;
   int _lastRenderedCount = 0;
+  String? _lastMachineId;
   String? _lastConvId;
   bool _wasActiveTab = false;
   bool _hasText = false;
@@ -61,17 +65,15 @@ class _AgentChatViewState extends State<AgentChatView> {
   void initState() {
     super.initState();
     _wasActiveTab = widget.isActiveTab;
+    _lastMachineId = widget.controller.activeMachine?.machineId;
     _lastConvId = widget.controller.activeConversationId;
+    final initialDraft = widget.controller.draftForSession(_lastConvId ?? '');
+    if (initialDraft.isNotEmpty) {
+      _setPromptTextSilently(initialDraft);
+    }
     widget.controller.sharedTextDraftNotifier.addListener(_consumeSharedTextDraft);
     _consumeSharedTextDraft();
-    _promptCtrl.addListener(() {
-      final raw = _promptCtrl.text;
-      final nonEmpty = raw.trim().isNotEmpty;
-      if (nonEmpty != _hasText && mounted) {
-        setState(() => _hasText = nonEmpty);
-      }
-      _inspectComposerTriggers(raw);
-    });
+    _promptCtrl.addListener(_onPromptChanged);
     _scrollCtrl.addListener(() {
       if (!_scrollCtrl.hasClients) return;
       final shouldShow = _scrollCtrl.offset > 220;
@@ -79,6 +81,32 @@ class _AgentChatViewState extends State<AgentChatView> {
         setState(() => _showJumpToLatest = shouldShow);
       }
     });
+  }
+
+  void _onPromptChanged() {
+    if (_suppressDraftListener) return;
+    final raw = _promptCtrl.text;
+    final nonEmpty = raw.trim().isNotEmpty;
+    widget.controller.setDraftForSession(_lastConvId ?? '', raw);
+    if (nonEmpty != _hasText && mounted) {
+      setState(() => _hasText = nonEmpty);
+    }
+    _inspectComposerTriggers(raw);
+  }
+
+  void _setPromptTextSilently(String value, {bool notifyState = false}) {
+    final nonEmpty = value.trim().isNotEmpty;
+    _suppressDraftListener = true;
+    _promptCtrl.value = TextEditingValue(
+      text: value,
+      selection: TextSelection.collapsed(offset: value.length),
+    );
+    _suppressDraftListener = false;
+    if (notifyState && nonEmpty != _hasText && mounted) {
+      setState(() => _hasText = nonEmpty);
+    } else {
+      _hasText = nonEmpty;
+    }
   }
 
   void _consumeSharedTextDraft() {
@@ -166,7 +194,9 @@ class _AgentChatViewState extends State<AgentChatView> {
   @override
   void dispose() {
     _mentionDebounce?.cancel();
+    widget.controller.flushDraftNow(_lastConvId ?? '');
     widget.controller.sharedTextDraftNotifier.removeListener(_consumeSharedTextDraft);
+    _promptCtrl.removeListener(_onPromptChanged);
     _promptCtrl.dispose();
     _chatSearchCtrl.dispose();
     _scrollCtrl.dispose();
@@ -196,9 +226,25 @@ class _AgentChatViewState extends State<AgentChatView> {
     final text = _promptCtrl.text.trim();
     if (text.isEmpty && !ctrl.hasReadyAttachments) return;
     if (ctrl.hasUploadingAttachments) return;
+    final hasUnuploadedAttachments = ctrl.pendingAttachments.any((a) => a.savedPath.isEmpty);
+    if (ctrl.phase != ConnectionPhase.connected && hasUnuploadedAttachments) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            text.isNotEmpty
+                ? 'Незагруженные вложения требуют подключения к ПК — текстовое сообщение сохранено в офлайн-очередь'
+                : 'Незагруженные вложения требуют подключения к ПК',
+          ),
+          duration: const Duration(milliseconds: 2600),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      if (text.isEmpty && !ctrl.hasReadyAttachments) return;
+    }
     HapticFeedback.lightImpact();
-    _draftsBySession.remove(ctrl.activeConversationId ?? '');
-    _promptCtrl.clear();
+    final key = ctrl.activeConversationId ?? '';
+    ctrl.setDraftForSession(key, '', immediate: true);
+    _setPromptTextSilently('', notifyState: true);
     FocusScope.of(context).unfocus();
     ctrl.sendPrompt(text);
     _jumpToLatest(animated: true);
@@ -228,16 +274,9 @@ class _AgentChatViewState extends State<AgentChatView> {
       return;
     }
 
-    var cleanPath = target;
-    if (lower.startsWith('file://')) {
-      final parsed = Uri.tryParse(target);
-      if (parsed != null && parsed.path.isNotEmpty) {
-        cleanPath = parsed.path;
-      } else {
-        cleanPath = target.substring(7);
-      }
-    }
-    final normTarget = cleanPath.replaceAll('\\', '/');
+    final parsedFile = parseFileLinkTarget(target);
+    final cleanPath = parsedFile?.path ?? target;
+    final normTarget = cleanPath.replaceAll(r'\', '/');
     if (isImagePathOrExt(normTarget)) {
       showFullscreenImageViewer(
         context,
@@ -247,22 +286,34 @@ class _AgentChatViewState extends State<AgentChatView> {
       );
       return;
     }
-    GitFileChange? matchedGitFile;
-    for (final gf in ctrl.gitFiles) {
-      final normGf = gf.path.replaceAll('\\', '/');
-      if (normTarget == normGf || normTarget.endsWith('/$normGf')) {
-        matchedGitFile = gf;
-        break;
+    if (parsedFile != null) {
+      GitFileChange? matchedGitFile;
+      for (final gf in ctrl.gitFiles) {
+        final normGf = gf.path.replaceAll(r'\', '/');
+        if (normTarget == normGf || normTarget.endsWith('/$normGf')) {
+          matchedGitFile = gf;
+          break;
+        }
       }
-    }
-    if (matchedGitFile != null && widget.onOpenFileDiff != null) {
-      widget.onOpenFileDiff!(matchedGitFile.path);
+      showWorkspaceFileViewerSheet(
+        context,
+        ctrl: ctrl,
+        rawTarget: target,
+        label: label,
+        conversationId: ctrl.activeConversationId,
+        onOpenGitDiff: matchedGitFile != null && widget.onOpenFileDiff != null
+            ? () {
+                Navigator.of(context).pop();
+                widget.onOpenFileDiff!(matchedGitFile!.path);
+              }
+            : null,
+      );
       return;
     }
-    Clipboard.setData(ClipboardData(text: cleanPath));
+    Clipboard.setData(ClipboardData(text: target));
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(
-        content: Text('Путь скопирован: $label'),
+        content: Text('Ссылка скопирована: $label'),
         duration: const Duration(milliseconds: 1200),
         behavior: SnackBarBehavior.floating,
       ),
@@ -366,29 +417,63 @@ class _AgentChatViewState extends State<AgentChatView> {
     }
     final visibleSteps = _memoVisibleSteps;
 
-    if (ctrl.activeConversationId != _lastConvId) {
-      final prevKey = _lastConvId ?? '';
-      final currentDraft = _promptCtrl.text;
-      if (currentDraft.trim().isEmpty) {
-        _draftsBySession.remove(prevKey);
-      } else {
-        _draftsBySession[prevKey] = currentDraft;
+    final curMachineId = ctrl.activeMachine?.machineId;
+    final machineChanged = curMachineId != _lastMachineId;
+    final convChanged = ctrl.activeConversationId != _lastConvId;
+    if (machineChanged || convChanged) {
+      if (convChanged && !machineChanged) {
+        ctrl.flushDraftNow(_lastConvId ?? '');
       }
+      _lastMachineId = curMachineId;
       _lastConvId = ctrl.activeConversationId;
-      _lastRenderedCount = visibleSteps.length;
-      final nextKey = ctrl.activeConversationId ?? '';
-      final restoredDraft = _draftsBySession[nextKey] ?? '';
-      if (_promptCtrl.text != restoredDraft) {
-        _promptCtrl.text = restoredDraft;
-        _promptCtrl.selection = TextSelection.collapsed(offset: restoredDraft.length);
-        _hasText = restoredDraft.trim().isNotEmpty;
-      }
+      _lastRenderedCount = ctrl.activeSteps.length;
+      final expectedMachineId = curMachineId;
+      final expectedKey = ctrl.activeConversationId ?? '';
+      _mentionDebounce?.cancel();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (widget.controller.activeMachine?.machineId != expectedMachineId) return;
+        if ((widget.controller.activeConversationId ?? '') != expectedKey) return;
+        final restoredDraft = widget.controller.draftForSession(expectedKey);
+        if (_promptCtrl.text != restoredDraft) {
+          _setPromptTextSilently(restoredDraft, notifyState: true);
+        }
+        widget.controller.clearMentionSuggestions();
+        if (_slashMenuOpen || _activeMentionToken != null) {
+          setState(() {
+            _slashMenuOpen = false;
+            _activeMentionToken = null;
+          });
+        }
+      });
       _jumpToLatest(fromBuild: true);
-    } else if (visibleSteps.length != _lastRenderedCount) {
-      final wasEmpty = _lastRenderedCount == 0;
-      _lastRenderedCount = visibleSteps.length;
-      if (wasEmpty || (visibleSteps.isNotEmpty && visibleSteps.last.role == 'user')) {
-        _jumpToLatest(fromBuild: true);
+    } else {
+      final currentKey = ctrl.activeConversationId ?? '';
+      final persistedDraft = ctrl.draftForSession(currentKey);
+      if (_promptCtrl.text.isEmpty &&
+          persistedDraft.isNotEmpty &&
+          !_pendingDraftSyncScheduled) {
+        _pendingDraftSyncScheduled = true;
+        final expectedMachineId = curMachineId;
+        final expectedKey = currentKey;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _pendingDraftSyncScheduled = false;
+          if (!mounted) return;
+          if (widget.controller.activeMachine?.machineId != expectedMachineId) return;
+          if ((widget.controller.activeConversationId ?? '') != expectedKey) return;
+          if (_promptCtrl.text.isNotEmpty) return;
+          final latest = widget.controller.draftForSession(expectedKey);
+          if (latest.isNotEmpty) {
+            _setPromptTextSilently(latest, notifyState: true);
+          }
+        });
+      }
+      if (visibleSteps.length != _lastRenderedCount) {
+        final wasEmpty = _lastRenderedCount == 0;
+        _lastRenderedCount = visibleSteps.length;
+        if (wasEmpty || (visibleSteps.isNotEmpty && visibleSteps.last.role == 'user')) {
+          _jumpToLatest(fromBuild: true);
+        }
       }
     }
 
@@ -462,6 +547,30 @@ class _AgentChatViewState extends State<AgentChatView> {
           onOpenArtifact: widget.onOpenArtifact,
           onInsertIntoComposer: _insertIntoComposer,
         ),
+
+        if (ctrl.isShowingOfflineCache)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            decoration: BoxDecoration(
+              color: TelemetryColors.warn.withValues(alpha: 0.1),
+              border: const Border(bottom: BorderSide(color: TelemetryColors.border)),
+            ),
+            child: const Row(
+              children: [
+                Icon(Icons.cloud_off_rounded, size: 14, color: TelemetryColors.warn),
+                SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    'Офлайн-кэш · черновики и сообщения уйдут при восстановлении связи',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: TelemetryColors.textSecondary),
+                  ),
+                ),
+              ],
+            ),
+          ),
 
         // Conversation Timeline (reverse: true guarantees offset 0.0 is ALWAYS the latest message)
         Expanded(
@@ -663,6 +772,96 @@ class _AgentChatViewState extends State<AgentChatView> {
                     Icons.close_rounded,
                     size: 16,
                     color: TelemetryColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        if (ctrl.pendingOutboundPrompts.isNotEmpty &&
+            ctrl.phase != ConnectionPhase.connected)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+            decoration: BoxDecoration(
+              color: TelemetryColors.bgPanel,
+              border: const Border(top: BorderSide(color: TelemetryColors.border)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.schedule_send_rounded,
+                      size: 13.5,
+                      color: TelemetryColors.warn,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'В офлайн-очереди: ${ctrl.pendingOutboundPrompts.length}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: TelemetryColors.warn,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                SizedBox(
+                  height: 30,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: ctrl.pendingOutboundPrompts.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 6),
+                    itemBuilder: (_, idx) {
+                      final item = ctrl.pendingOutboundPrompts[idx];
+                      final preview = item.prompt.replaceAll('\n', ' ').trim();
+                      return Container(
+                        constraints: const BoxConstraints(maxWidth: 210),
+                        padding: const EdgeInsets.fromLTRB(8, 2, 2, 2),
+                        decoration: BoxDecoration(
+                          color: TelemetryColors.bgElevated,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: TelemetryColors.warn.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                preview.isEmpty ? 'Сообщение' : preview,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: TelemetryColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                              tooltip: 'Отменить отправку',
+                              onPressed: () {
+                                HapticFeedback.selectionClick();
+                                ctrl.cancelLocalPendingPrompt(item.reqId);
+                              },
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                size: 14,
+                                color: TelemetryColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
                 ),
               ],

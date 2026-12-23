@@ -4,8 +4,8 @@
  */
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { readJsonFileSafe, writeJsonFile } from './internal-helpers.mjs';
 
 function parseCronField(field, min, max) {
   const f = String(field || '*').trim();
@@ -79,21 +79,12 @@ export class ScheduleManager extends EventEmitter {
   }
 
   _load() {
-    if (!existsSync(this.filePath)) {
-      this.tasks = [];
-      return;
-    }
-    try {
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf-8'));
-      this.tasks = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      this.tasks = [];
-    }
+    const parsed = readJsonFileSafe(this.filePath, null);
+    this.tasks = Array.isArray(parsed) ? parsed : [];
   }
 
   _save() {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    writeFileSync(this.filePath, JSON.stringify(this.tasks, null, 2));
+    writeJsonFile(this.filePath, this.tasks);
   }
 
   _computeNextRunAt(task, fromMs = Date.now()) {

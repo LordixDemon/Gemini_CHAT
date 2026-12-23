@@ -11,28 +11,9 @@ import {
   parseAskQuestionArgs,
   summarizeToolCall,
 } from '@agy-remote/protocol';
+import { addCappedSet, setCappedMap } from './internal-helpers.mjs';
 
 const MAX_SESSION_STATE_ENTRIES = 500;
-
-function addCappedSet(set, value, max = MAX_SESSION_STATE_ENTRIES) {
-  if (set.has(value)) {
-    set.delete(value);
-  } else if (set.size >= max) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
-  }
-  set.add(value);
-}
-
-function setCappedMap(map, key, value, max = MAX_SESSION_STATE_ENTRIES) {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= max) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, value);
-}
 
 export class ApprovalGate extends EventEmitter {
   /**
@@ -78,9 +59,9 @@ export class ApprovalGate extends EventEmitter {
       this.turboConversations.delete(cleanConv);
       return { ok: true, conversationId: cleanConv, mode: '' };
     }
-    setCappedMap(this.sessionApprovalModes, cleanConv, cleanMode);
+    setCappedMap(this.sessionApprovalModes, cleanConv, cleanMode, MAX_SESSION_STATE_ENTRIES);
     if (cleanMode === 'turbo') {
-      addCappedSet(this.turboConversations, cleanConv);
+      addCappedSet(this.turboConversations, cleanConv, MAX_SESSION_STATE_ENTRIES);
     } else {
       this.turboConversations.delete(cleanConv);
     }
@@ -114,7 +95,7 @@ export class ApprovalGate extends EventEmitter {
   markConversationTurbo(conversationId = '') {
     const clean = String(conversationId || '').trim();
     if (clean) {
-      addCappedSet(this.turboConversations, clean);
+      addCappedSet(this.turboConversations, clean, MAX_SESSION_STATE_ENTRIES);
       this._knownNonTurboIds.delete(clean);
     }
   }
@@ -130,7 +111,7 @@ export class ApprovalGate extends EventEmitter {
       for (const rawId of existingConvIds) {
         const id = String(rawId || '').trim();
         if (id && !this.turboConversations.has(id)) {
-          addCappedSet(this._knownNonTurboIds, id);
+          addCappedSet(this._knownNonTurboIds, id, MAX_SESSION_STATE_ENTRIES);
         }
       }
     }
@@ -353,7 +334,7 @@ export class ApprovalGate extends EventEmitter {
       conversationId !== 'global' &&
       !this._knownNonTurboIds.has(conversationId);
     if (isPendingNewTurbo) {
-      addCappedSet(this.turboConversations, conversationId);
+      addCappedSet(this.turboConversations, conversationId, MAX_SESSION_STATE_ENTRIES);
     }
     if (mode === 'turbo' || this.turboConversations.has(conversationId)) {
       this._recordHistory({ toolName, summary, conversationId, decision: 'allow (turbo)' });
@@ -511,7 +492,11 @@ export class ApprovalGate extends EventEmitter {
     if (input.decision === 'allow' || input.decision === 'allow_session') {
       hookDecision = 'allow';
       if (input.decision === 'allow_session') {
-        addCappedSet(this.sessionAllowRules, `${entry.item.conversationId}:${entry.item.toolName}`);
+        addCappedSet(
+          this.sessionAllowRules,
+          `${entry.item.conversationId}:${entry.item.toolName}`,
+          MAX_SESSION_STATE_ENTRIES,
+        );
       }
       reason = reason || `Approved remotely via ${input.byDevice || 'Antigravity Mobile'}.`;
     } else if (input.decision === 'deny') {

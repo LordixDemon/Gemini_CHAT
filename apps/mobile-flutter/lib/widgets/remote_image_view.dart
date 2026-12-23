@@ -3,6 +3,9 @@ import 'package:flutter/services.dart';
 
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import '../utils/media_and_formatters.dart';
+
+export '../utils/media_and_formatters.dart' show normalizeMarkdownImageTarget;
 
 class RemoteImageItem {
   final String path;
@@ -11,10 +14,6 @@ class RemoteImageItem {
   const RemoteImageItem({required this.path, this.caption = ''});
 }
 
-final RegExp _imageExtCheckRe = RegExp(
-  r'\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$',
-  caseSensitive: false,
-);
 final RegExp _svgExtCheckRe = RegExp(r'\.svg(?:[?#].*)?$', caseSensitive: false);
 final RegExp _userUploadPathRe = RegExp(
   r'(?:^|:\s*|`|\()((?:file://)?(?:/[^\s`\)\]]+|\.antigravity-uploads/[^\s`\)\]]+)\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg))(?=`|\s|$|\))',
@@ -22,29 +21,9 @@ final RegExp _userUploadPathRe = RegExp(
   multiLine: true,
 );
 
-bool isImagePathOrExt(String target) {
-  final clean = target.trim();
-  if (clean.isEmpty) return false;
-  final lower = clean.toLowerCase();
-  if (lower.startsWith('http://') || lower.startsWith('https://')) {
-    return false;
-  }
-  return _imageExtCheckRe.hasMatch(clean);
-}
+bool isImagePathOrExt(String target) => isImagePath(target, allowHttp: false);
 
 bool isSvgPath(String target) => _svgExtCheckRe.hasMatch(target.trim());
-
-String normalizeMarkdownImageTarget(String raw) {
-  var s = raw.trim();
-  if (s.startsWith('<') && s.endsWith('>') && s.length > 2) {
-    s = s.substring(1, s.length - 1).trim();
-  }
-  final titleMatch = RegExp(r'^(.+?)\s+"[^"]*"$').firstMatch(s);
-  if (titleMatch != null) {
-    s = titleMatch.group(1)!.trim();
-  }
-  return s;
-}
 
 String fileNameFromImagePath(String rawPath) {
   final clean = normalizeMarkdownImageTarget(rawPath).replaceAll('\\', '/');
@@ -64,16 +43,6 @@ List<RemoteImageItem> extractUploadedImageItems(String content) {
     out.add(RemoteImageItem(path: raw, caption: fileNameFromImagePath(raw)));
   }
   return out;
-}
-
-String _formatBytesLabel(int bytes) {
-  if (bytes >= 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} МБ';
-  }
-  if (bytes >= 1024) {
-    return '${(bytes / 1024).round()} КБ';
-  }
-  return '$bytes Б';
 }
 
 class RemoteImageThumbnail extends StatefulWidget {
@@ -128,6 +97,8 @@ class _RemoteImageThumbnailState extends State<RemoteImageThumbnail> {
     _loadFuture = widget.controller.fetchImageBytes(
       widget.path,
       conversationId: widget.conversationId,
+      thumb: true,
+      maxWidth: 480,
     );
   }
 
@@ -137,6 +108,8 @@ class _RemoteImageThumbnailState extends State<RemoteImageThumbnail> {
       _loadFuture = widget.controller.fetchImageBytes(
         widget.path,
         conversationId: widget.conversationId,
+        thumb: true,
+        maxWidth: 480,
       );
     });
   }
@@ -327,7 +300,7 @@ class _RemoteImageThumbnailState extends State<RemoteImageThumbnail> {
                       ),
                       const SizedBox(width: 6),
                       Text(
-                        _formatBytesLabel(bytes.length),
+                        formatBytesLabel(bytes.length, kbFractionDigits: 0),
                         style: const TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 10.5,
@@ -420,6 +393,40 @@ class _FullscreenImageGalleryDialogState extends State<_FullscreenImageGalleryDi
       () => widget.controller.fetchImageBytes(
         widget.items[idx].path,
         conversationId: widget.conversationId,
+        thumb: false,
+      ),
+    );
+  }
+
+  Widget _buildZoomableImage(Uint8List bytes) {
+    return InteractiveViewer(
+      minScale: 0.8,
+      maxScale: 6.0,
+      child: Center(
+        child: Image.memory(
+          bytes,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusPill({required Widget child}) {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 72,
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: const Color(0xCC0B0F1A),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: TelemetryColors.border),
+          ),
+          child: child,
+        ),
       ),
     );
   }
@@ -452,10 +459,59 @@ class _FullscreenImageGalleryDialogState extends State<_FullscreenImageGalleryDi
                     ),
                   );
                 }
+                final cachedFull = widget.controller.getCachedImageBytesSync(
+                  item.path,
+                  conversationId: widget.conversationId,
+                  thumb: false,
+                );
+                final cachedThumb = (cachedFull == null || cachedFull.isEmpty)
+                    ? widget.controller.getCachedImageBytesSync(
+                        item.path,
+                        conversationId: widget.conversationId,
+                        thumb: true,
+                        maxWidth: 480,
+                      )
+                    : null;
                 return FutureBuilder<Uint8List?>(
                   future: _futureFor(idx),
+                  initialData: cachedFull,
                   builder: (_, snap) {
                     if (snap.connectionState == ConnectionState.waiting) {
+                      if (cachedFull != null && cachedFull.isNotEmpty) {
+                        return _buildZoomableImage(cachedFull);
+                      }
+                      if (cachedThumb != null && cachedThumb.isNotEmpty) {
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            _buildZoomableImage(cachedThumb),
+                            _buildStatusPill(
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 13,
+                                    height: 13,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      value: isFlutterTestRuntime ? 0.6 : null,
+                                      color: TelemetryColors.accentBright,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  const Text(
+                                    'Загрузка оригинала…',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: TelemetryColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        );
+                      }
                       return Center(
                         child: CircularProgressIndicator(
                           strokeWidth: 2.2,
@@ -466,6 +522,45 @@ class _FullscreenImageGalleryDialogState extends State<_FullscreenImageGalleryDi
                     }
                     final bytes = snap.data;
                     if (bytes == null || bytes.isEmpty) {
+                      if (cachedThumb != null && cachedThumb.isNotEmpty) {
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            _buildZoomableImage(cachedThumb),
+                            _buildStatusPill(
+                              child: InkWell(
+                                onTap: () {
+                                  setState(() {
+                                    _futures[idx] = widget.controller.fetchImageBytes(
+                                      item.path,
+                                      conversationId: widget.conversationId,
+                                      thumb: false,
+                                    );
+                                  });
+                                },
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.refresh_rounded,
+                                      size: 14,
+                                      color: TelemetryColors.warn,
+                                    ),
+                                    SizedBox(width: 6),
+                                    Text(
+                                      'Оригинал не загружен · Повторить',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: TelemetryColors.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      }
                       return Center(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
@@ -487,6 +582,7 @@ class _FullscreenImageGalleryDialogState extends State<_FullscreenImageGalleryDi
                                   _futures[idx] = widget.controller.fetchImageBytes(
                                     item.path,
                                     conversationId: widget.conversationId,
+                                    thumb: false,
                                   );
                                 });
                               },
@@ -497,17 +593,7 @@ class _FullscreenImageGalleryDialogState extends State<_FullscreenImageGalleryDi
                         ),
                       );
                     }
-                    return InteractiveViewer(
-                      minScale: 0.8,
-                      maxScale: 6.0,
-                      child: Center(
-                        child: Image.memory(
-                          bytes,
-                          fit: BoxFit.contain,
-                          gaplessPlayback: true,
-                        ),
-                      ),
-                    );
+                    return _buildZoomableImage(bytes);
                   },
                 );
               },

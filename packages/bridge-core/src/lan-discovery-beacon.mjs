@@ -163,6 +163,12 @@ export class LanDiscoveryBeacon {
     }
   }
 
+  getMdnsPid() {
+    return this.mdnsProc && this.mdnsProc.exitCode === null && this.mdnsProc.signalCode === null
+      ? (this.mdnsProc.pid ?? null)
+      : null;
+  }
+
   async stop() {
     this._detachExitHook();
     if (this._bindingUdpSocket && this._bindingUdpSocket !== this.udpSocket) {

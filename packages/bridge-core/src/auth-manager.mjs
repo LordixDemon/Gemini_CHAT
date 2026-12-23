@@ -3,11 +3,34 @@
  * Persistent Host State, and Smart LAN IPv4 Interface Discovery.
  */
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { readJsonFileSafe, writeJsonFile } from './internal-helpers.mjs';
 
 const PAIRING_TTL_MS = 10 * 60 * 1000; // 10 minutes per rotating PIN/QR
+
+const PUBLIC_SETTING_KEYS = [
+  'approvalMode',
+  'defaultModel',
+  'preferredLanIp',
+  'cloudflareMode',
+  'cloudflareEdgeUrl',
+];
+
+/**
+ * Returns only the public, non-sensitive settings safe to broadcast over WebSocket.
+ */
+export function sanitizePublicSettings(settings = {}) {
+  const s = settings && typeof settings === 'object' ? settings : {};
+  const out = {};
+  for (const key of PUBLIC_SETTING_KEYS) {
+    if (Object.hasOwn(s, key) && s[key] !== undefined) {
+      out[key] = s[key];
+    }
+  }
+  return out;
+}
 
 function safeEqual(a, b) {
   const bufA = Buffer.from(String(a ?? ''), 'utf-8');
@@ -71,15 +94,11 @@ export class AuthManager {
 
   _loadOrCreateState() {
     mkdirSync(this.stateDir, { recursive: true });
-    if (existsSync(this.stateFile)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
-        if (parsed && parsed.machineId && parsed.signingSecret) {
-          parsed.devices = parsed.devices && typeof parsed.devices === 'object' ? parsed.devices : {};
-          parsed.settings = parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {};
-          return parsed;
-        }
-      } catch {}
+    const parsed = readJsonFileSafe(this.stateFile, null);
+    if (parsed && parsed.machineId && parsed.signingSecret) {
+      parsed.devices = parsed.devices && typeof parsed.devices === 'object' ? parsed.devices : {};
+      parsed.settings = parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {};
+      return parsed;
     }
 
     const fresh = {
@@ -102,8 +121,7 @@ export class AuthManager {
   }
 
   _saveState(st = this.state) {
-    mkdirSync(dirname(this.stateFile), { recursive: true });
-    writeFileSync(this.stateFile, JSON.stringify(st, null, 2), { mode: 0o600 });
+    writeJsonFile(this.stateFile, st, { mode: 0o600 });
   }
 
   updateSettings(patch = {}) {
@@ -114,6 +132,10 @@ export class AuthManager {
 
   getSettings() {
     return { ...this.state.settings };
+  }
+
+  getPublicSettings() {
+    return sanitizePublicSettings(this.state.settings);
   }
 
   rotatePairing() {
@@ -212,21 +234,17 @@ export class AuthManager {
 
   writeRuntimeDiscovery(port, extra = {}) {
     const file = runtimeDiscoveryPath(this.stateDir);
-    writeFileSync(
+    writeJsonFile(
       file,
-      JSON.stringify(
-        {
-          pid: process.pid,
-          port,
-          machineId: this.state.machineId,
-          machineName: this.state.machineName,
-          ipcSecret: this.state.ipcSecret,
-          startedAt: Date.now(),
-          ...extra,
-        },
-        null,
-        2,
-      ),
+      {
+        pid: process.pid,
+        port,
+        machineId: this.state.machineId,
+        machineName: this.state.machineName,
+        ipcSecret: this.state.ipcSecret,
+        startedAt: Date.now(),
+        ...extra,
+      },
       { mode: 0o600 },
     );
   }

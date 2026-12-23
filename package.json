@@ -15,6 +15,7 @@
     "install:vscode": "node scripts/install-vscode-extension.mjs",
     "build:plugin": "node scripts/install-agy-plugin.mjs --local-only",
     "install:plugin": "node scripts/install-agy-plugin.mjs",
+    "install:daemon": "node scripts/install-daemon.mjs",
     "install:all": "npm run build && npm run install:plugin && npm run install:vscode",
     "typecheck:edge": "tsc -p apps/cloudflare-edge/tsconfig.json --noEmit",
     "typecheck:vscode": "tsc -p apps/vscode-extension/tsconfig.json --noEmit",

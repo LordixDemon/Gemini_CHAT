@@ -825,4 +825,94 @@ html, body {
   border-radius: 6px;
 }
 
+/* Context Window Indicator & Modal */
+.ctx-badge {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  padding: 3px 8px 4px;
+  line-height: 1.15;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.ctx-badge:hover {
+  border-color: var(--cyan);
+}
+.ctx-bar {
+  display: block;
+  width: 100%;
+  min-width: 72px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+.ctx-bar-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--cyan);
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+.ctx-badge.ctx-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--warn);
+}
+.ctx-bar-fill.ctx-warn {
+  background: var(--warn);
+}
+.ctx-badge.ctx-danger {
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #FCA5A5;
+}
+.ctx-bar-fill.ctx-danger {
+  background: var(--danger);
+}
+.context-modal-sheet {
+  width: min(440px, 94vw);
+}
+.context-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  white-space: normal;
+}
+.context-progress-lg {
+  height: 6px;
+  margin-top: 8px;
+}
+.context-stats-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 12px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.context-stat-label {
+  color: var(--muted);
+}
+.context-stat-val {
+  font-family: var(--font-mono);
+  text-align: right;
+  color: var(--text);
+}
+.context-warn-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.14);
+  color: #FCA5A5;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.context-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 

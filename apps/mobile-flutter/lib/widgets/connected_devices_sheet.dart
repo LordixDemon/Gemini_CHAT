@@ -12,6 +12,8 @@ Future<void> showConnectedDevicesSheet(
 ) async {
   HapticFeedback.selectionClick();
   ctrl.requestDevicesList();
+  ctrl.requestBridgeMetrics();
+  ctrl.sendRpc('peers.list', const {});
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -30,7 +32,20 @@ Future<void> showConnectedDevicesSheet(
   );
 }
 
-class _ConnectedDevicesSheetBody extends StatelessWidget {
+String _formatPeerUptime(int totalSeconds) {
+  final sec = totalSeconds < 0 ? 0 : totalSeconds;
+  if (sec < 60) return '$secс';
+  final min = sec ~/ 60;
+  if (min < 60) return '$minм';
+  final hr = min ~/ 60;
+  final remMin = min % 60;
+  if (hr < 24) return remMin > 0 ? '$hrч $remMinм' : '$hrч';
+  final days = hr ~/ 24;
+  final remHr = hr % 24;
+  return remHr > 0 ? '$daysд $remHrч' : '$daysд';
+}
+
+class _ConnectedDevicesSheetBody extends StatefulWidget {
   final BridgeController controller;
   final ScrollController scrollController;
   final VoidCallback onClose;
@@ -40,6 +55,17 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
     required this.scrollController,
     required this.onClose,
   });
+
+  @override
+  State<_ConnectedDevicesSheetBody> createState() => _ConnectedDevicesSheetBodyState();
+}
+
+class _ConnectedDevicesSheetBodyState extends State<_ConnectedDevicesSheetBody> {
+  final Set<String> _updatingPeerIds = <String>{};
+
+  BridgeController get controller => widget.controller;
+  ScrollController get scrollController => widget.scrollController;
+  VoidCallback get onClose => widget.onClose;
 
   IconData _platformIcon(String platform) {
     final p = platform.toLowerCase();
@@ -76,6 +102,51 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
     );
     if (confirmed == true) {
       controller.revokePairedDevice(dev.id);
+    }
+  }
+
+  Future<void> _confirmRemotePeerUpdate(BuildContext context, LanPeerInfo peer) async {
+    final cleanName = TelemetryFormatters.cleanMachineName(peer.machineName);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Обновить мост на «$cleanName»?'),
+        content: const Text(
+          'Будет запущено удалённое обновление и перезапуск моста. Во время процесса пир может временно отключиться (до 2 минут).',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Обновить'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(this.context);
+    setState(() => _updatingPeerIds.add(peer.peerId));
+    try {
+      final res = await controller.triggerPeerUpdate(peer.peerId);
+      final ok = res != null && res['ok'] == true;
+      final text = ok
+          ? (res['message'] ?? 'Мост на «$cleanName» обновлён').toString()
+          : (res?['error'] ?? res?['message'] ?? 'Не удалось обновить мост на «$cleanName»')
+                .toString();
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(text),
+          backgroundColor: ok ? TelemetryColors.live : TelemetryColors.danger,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _updatingPeerIds.remove(peer.peerId));
+      }
     }
   }
 
@@ -160,7 +231,11 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     tooltip: 'Обновить список',
-                    onPressed: controller.requestDevicesList,
+                    onPressed: () {
+                      controller.requestDevicesList();
+                      controller.requestBridgeMetrics();
+                      controller.sendRpc('peers.list', const {});
+                    },
                     icon: const Icon(Icons.refresh_rounded, size: 20),
                   ),
                   IconButton(
@@ -480,6 +555,31 @@ class _ConnectedDevicesSheetBody extends StatelessWidget {
                       ],
                     ],
 
+                    if (controller.lanPeers.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        'LAN-ПИРЫ (${controller.lanPeers.length})',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.8,
+                          color: TelemetryColors.textDim,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      for (final peer in controller.lanPeers) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: _LanPeerCard(
+                            peer: peer,
+                            hostMetrics: controller.bridgeMetrics,
+                            updating: _updatingPeerIds.contains(peer.peerId),
+                            onUpdatePressed: () => _confirmRemotePeerUpdate(context, peer),
+                          ),
+                        ),
+                      ],
+                    ],
+
                     const SizedBox(height: 14),
 
                     // 3. Paired Mobile Devices on This Mac
@@ -646,6 +746,165 @@ class _PairedDeviceRow extends StatelessWidget {
                 color: TelemetryColors.danger,
               ),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LanPeerCard extends StatelessWidget {
+  final LanPeerInfo peer;
+  final BridgeMetricsInfo? hostMetrics;
+  final bool updating;
+  final VoidCallback onUpdatePressed;
+
+  const _LanPeerCard({
+    required this.peer,
+    required this.hostMetrics,
+    required this.updating,
+    required this.onUpdatePressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final h = peer.health;
+    final cleanName = TelemetryFormatters.cleanMachineName(peer.machineName);
+    final statusColor = peer.isConnected ? TelemetryColors.live : TelemetryColors.textDim;
+    final versionMismatch =
+        h != null &&
+        hostMetrics != null &&
+        h.gitCommit.isNotEmpty &&
+        hostMetrics!.gitCommit.isNotEmpty &&
+        h.gitCommit != hostMetrics!.gitCommit;
+    final statusParts = <String>[
+      peer.isConnected ? 'Подключён' : 'Отключён',
+      if (peer.latencyMs != null) '${peer.latencyMs} мс',
+      if (peer.sessionCount > 0) '${peer.sessionCount} сес.',
+    ];
+
+    final healthParts = h == null
+        ? const <String>[]
+        : <String>[
+            if (h.bridgeVersion.isNotEmpty) 'v${h.bridgeVersion}',
+            if (h.gitCommit.isNotEmpty) h.gitCommit,
+            '${h.rssMb.toStringAsFixed(0)} МБ RAM',
+            _formatPeerUptime(h.uptimeSec),
+            if (h.cloudflaredStatus.isNotEmpty) 'CF: ${h.cloudflaredStatus}',
+          ];
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: TelemetryColors.bgElevated,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: (h?.ramAlert == true)
+              ? TelemetryColors.danger.withValues(alpha: 0.5)
+              : (versionMismatch
+                    ? TelemetryColors.warn.withValues(alpha: 0.45)
+                    : TelemetryColors.border),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: peer.isConnected ? 0.14 : 0.08),
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Icon(Icons.lan_rounded, size: 18, color: statusColor),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      cleanName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      statusParts.join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.5, color: statusColor),
+                    ),
+                  ],
+                ),
+              ),
+              if (peer.isConnected && h != null && h.canRemoteUpdate)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    textStyle: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: updating ? null : onUpdatePressed,
+                  icon: updating
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        )
+                      : const Icon(Icons.system_update_alt_rounded, size: 14),
+                  label: const Text('Обновить мост'),
+                ),
+            ],
+          ),
+          if (peer.lanUrl.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Text(
+              peer.lanUrl,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 11,
+                color: TelemetryColors.textDim,
+              ),
+            ),
+          ],
+          if (h != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              healthParts.join(' · '),
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 11,
+                color: TelemetryColors.textSecondary,
+              ),
+            ),
+            if (versionMismatch || h.ramAlert) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  if (versionMismatch)
+                    const _DeviceBadgeChip(
+                      label: 'Версия отличается',
+                      color: TelemetryColors.warn,
+                      fillAlpha: 0.16,
+                    ),
+                  if (h.ramAlert)
+                    const _DeviceBadgeChip(
+                      label: 'RAM ALERT',
+                      color: TelemetryColors.danger,
+                      fillAlpha: 0.18,
+                    ),
+                ],
+              ),
+            ],
+          ],
         ],
       ),
     );

@@ -54,6 +54,8 @@ class PendingOutboundPrompt {
   final String model;
   final bool turbo;
   final String peerId;
+  final String machineId;
+  final int createdAtMs;
   bool sentOnCurrentSocket = false;
   Timer? ackTimer;
 
@@ -66,5 +68,36 @@ class PendingOutboundPrompt {
     this.model = '',
     this.turbo = true,
     this.peerId = '',
+    this.machineId = '',
+    this.createdAtMs = 0,
   });
+
+  Map<String, dynamic> toJson() => {
+    'reqId': reqId,
+    if (conversationId != null) 'conversationId': conversationId,
+    'prompt': prompt,
+    if (workspace != null) 'workspace': workspace,
+    'model': model,
+    'turbo': turbo,
+    'peerId': peerId,
+    'machineId': machineId,
+    'createdAtMs': createdAtMs,
+  };
+
+  factory PendingOutboundPrompt.fromJson(Map<String, dynamic> json) {
+    final rawConv = json['conversationId'];
+    final rawWs = json['workspace'];
+    return PendingOutboundPrompt(
+      reqId: (json['reqId'] ?? '').toString(),
+      conversationId: rawConv == null || rawConv.toString().isEmpty ? null : rawConv.toString(),
+      prompt: (json['prompt'] ?? '').toString(),
+      workspace: rawWs == null || rawWs.toString().isEmpty ? null : rawWs.toString(),
+      optimisticSeq: null,
+      model: (json['model'] ?? '').toString(),
+      turbo: json['turbo'] is bool ? json['turbo'] as bool : true,
+      peerId: (json['peerId'] ?? '').toString(),
+      machineId: (json['machineId'] ?? '').toString(),
+      createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
 }

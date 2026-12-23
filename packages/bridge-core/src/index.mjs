@@ -9,7 +9,7 @@ import { BrainWatcher } from './brain-watcher.mjs';
 import { AcpSessionRunner } from './acp-runner.mjs';
 import { AgentDriver } from './agent-driver.mjs';
 import { HostRegistry } from './host-registry.mjs';
-import { WorkspaceOps } from './workspace-ops.mjs';
+import { WorkspaceOps, isSensitiveFilePath } from './workspace-ops.mjs';
 import { ApprovalGate } from './approval-gate.mjs';
 import { ChangeTracker, computeUnifiedTextDiff } from './change-tracker.mjs';
 import { CloudflareConnector } from './cloudflare-connector.mjs';
@@ -34,15 +34,17 @@ import {
   makeFederatedId,
   parseFederatedId,
 } from './peer-federation.mjs';
-import { WsPeer, upgradeToWebSocket } from './rfc6455-ws.mjs';
+import { WsPeer, negotiatePermessageDeflate, upgradeToWebSocket } from './rfc6455-ws.mjs';
 import { dispatchClientRpc } from './rpc-router.mjs';
 import {
+  acceptsGzip,
   applyCorsHeaders,
   extractBearerToken,
   readJsonBody,
   sendJson,
   serveStaticAsset,
 } from './http-helpers.mjs';
+import { inferModelContextLimit } from './transcript-helpers.mjs';
 
 export {
   AuthManager,
@@ -51,6 +53,7 @@ export {
   AgentDriver,
   HostRegistry,
   WorkspaceOps,
+  isSensitiveFilePath,
   ApprovalGate,
   ChangeTracker,
   computeUnifiedTextDiff,
@@ -65,13 +68,16 @@ export {
   makeFederatedId,
   parseFederatedId,
   WsPeer,
+  negotiatePermessageDeflate,
   upgradeToWebSocket,
   dispatchClientRpc,
+  acceptsGzip,
   applyCorsHeaders,
   extractBearerToken,
   readJsonBody,
   sendJson,
   serveStaticAsset,
+  inferModelContextLimit,
   discoverLanAddresses,
   defaultStateDir,
   runtimeDiscoveryPath,
@@ -190,10 +196,19 @@ export class BridgeIpcClient {
     return this._request('POST', '/internal/rpc', { type, payload, deviceName });
   }
 
-  async fetchImage({ path, conversationId = '', peerId = '' } = {}, _retried = false) {
+  async fetchImage(
+    { path, conversationId = '', peerId = '', thumb = false, maxWidth } = {},
+    _retried = false,
+  ) {
     const q = new URLSearchParams({ path: String(path || '') });
     if (conversationId) q.set('conversationId', String(conversationId));
     if (peerId) q.set('peerId', String(peerId));
+    if (thumb) {
+      q.set('thumb', '1');
+      if (Number.isFinite(Number(maxWidth)) && Number(maxWidth) > 0) {
+        q.set('w', String(Math.floor(Number(maxWidth))));
+      }
+    }
     const url = `${this.baseUrl}/internal/image?${q.toString()}`;
     try {
       const res = await fetch(url, {
@@ -201,7 +216,7 @@ export class BridgeIpcClient {
       });
       if (!res.ok) {
         if (!_retried && res.status === 403 && this._refreshFromDiscovery()) {
-          return this.fetchImage({ path, conversationId, peerId }, true);
+          return this.fetchImage({ path, conversationId, peerId, thumb, maxWidth }, true);
         }
         const err = await res.json().catch(() => null);
         return { ok: false, status: res.status, error: err?.error || `Image HTTP ${res.status}` };
@@ -212,10 +227,11 @@ export class BridgeIpcClient {
         status: 200,
         mimeType: res.headers.get('content-type') || 'image/png',
         buffer: Buffer.from(ab),
+        isThumbnail: res.headers.get('x-image-thumbnail') === '1',
       };
     } catch (err) {
       if (!_retried && this._refreshFromDiscovery()) {
-        return this.fetchImage({ path, conversationId, peerId }, true);
+        return this.fetchImage({ path, conversationId, peerId, thumb, maxWidth }, true);
       }
       return { ok: false, status: 502, error: err?.message || 'Image fetch failed' };
     }

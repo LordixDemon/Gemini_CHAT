@@ -5,10 +5,12 @@ import 'package:flutter/services.dart';
 
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import '../utils/media_and_formatters.dart';
 import '../widgets/approval_gate_card.dart';
 import '../widgets/chat_view.dart';
 import '../widgets/connected_devices_sheet.dart';
 import '../widgets/git_diff_view.dart';
+import '../widgets/handoff_sheet.dart';
 import '../widgets/interactive_question_card.dart';
 import '../widgets/markdown_view.dart';
 import '../widgets/model_picker_sheet.dart';
@@ -17,6 +19,7 @@ import '../widgets/roadmap_sheets.dart';
 import '../widgets/sessions_view.dart';
 import '../widgets/sheet_chrome.dart';
 import '../widgets/terminal_view.dart';
+import '../widgets/workspace_file_viewer_sheet.dart';
 
 class CockpitScreen extends StatefulWidget {
   final BridgeController controller;
@@ -302,6 +305,22 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       icon: const Icon(Icons.toc_rounded, size: 18),
                       label: const Text('Разделы'),
                     ),
+                  if (widget.controller.activeConversationId != null)
+                    IconButton(
+                      tooltip: 'Перебросить на ПК',
+                      onPressed: () async {
+                        final convId = widget.controller.activeConversationId;
+                        if (convId == null || convId.isEmpty) return;
+                        Navigator.pop(ctx);
+                        await showSessionHandoffSheet(
+                          context,
+                          ctrl: widget.controller,
+                          sourceConversationId: convId,
+                          preselectedArtifactFileName: fileName,
+                        );
+                      },
+                      icon: const Icon(Icons.drive_file_move_outlined, size: 20),
+                    ),
                   IconButton(
                     onPressed: () => Navigator.pop(ctx),
                     icon: const Icon(Icons.close_rounded),
@@ -322,12 +341,22 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       caption: alt,
                     ),
                     onTapLink: (target, label) {
-                      if (isImagePathOrExt(target)) {
+                      final parsedFile = parseFileLinkTarget(target);
+                      final imagePath = parsedFile?.path ?? normalizeMarkdownImageTarget(target);
+                      if (isImagePathOrExt(imagePath)) {
                         showFullscreenImageViewer(
                           ctx,
                           widget.controller,
-                          initialPath: normalizeMarkdownImageTarget(target),
+                          initialPath: imagePath,
                           initialCaption: label,
+                        );
+                      } else if (parsedFile != null) {
+                        showWorkspaceFileViewerSheet(
+                          ctx,
+                          ctrl: widget.controller,
+                          rawTarget: target,
+                          label: label,
+                          conversationId: widget.controller.activeConversationId,
                         );
                       } else {
                         Clipboard.setData(ClipboardData(text: target));

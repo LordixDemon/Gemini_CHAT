@@ -1,14 +1,30 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../models/remote_models.dart';
 import '../services/bridge_controller.dart';
 import '../theme/telemetry_theme.dart';
+import '../utils/media_and_formatters.dart';
 import 'sheet_chrome.dart';
+
+String _formatBridgeUptime(int totalSeconds) {
+  final sec = totalSeconds < 0 ? 0 : totalSeconds;
+  if (sec < 60) return '$secс';
+  final min = sec ~/ 60;
+  if (min < 60) return '$minм';
+  final hr = min ~/ 60;
+  final remMin = min % 60;
+  if (hr < 24) return remMin > 0 ? '$hrч $remMinм' : '$hrч';
+  final days = hr ~/ 24;
+  final remHr = hr % 24;
+  return remHr > 0 ? '$daysд $remHrч' : '$daysд';
+}
 
 Future<void> showAgentEnvironmentSheet(BuildContext context, BridgeController ctrl) async {
   HapticFeedback.selectionClick();
   ctrl.refreshAgentEnvironment();
   ctrl.refreshHostTelemetry();
+  ctrl.requestBridgeMetrics();
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -20,6 +36,7 @@ Future<void> showAgentEnvironmentSheet(BuildContext context, BridgeController ct
         builder: (ctx, _) {
           final env = ctrl.agentEnvironment;
           final telem = ctrl.hostTelemetry;
+          final metrics = ctrl.bridgeMetrics;
           return DraggableScrollableSheet(
             expand: false,
             initialChildSize: 0.78,
@@ -45,6 +62,7 @@ Future<void> showAgentEnvironmentSheet(BuildContext context, BridgeController ct
                         onPressed: () {
                           ctrl.refreshAgentEnvironment();
                           ctrl.refreshHostTelemetry();
+                          ctrl.requestBridgeMetrics();
                         },
                         icon: const Icon(Icons.refresh_rounded, size: 19),
                       ),
@@ -78,6 +96,10 @@ Future<void> showAgentEnvironmentSheet(BuildContext context, BridgeController ct
                         ],
                       ),
                     ),
+                  ],
+                  if (metrics != null) ...[
+                    const SizedBox(height: 6),
+                    _BridgeMetricsCard(metrics: metrics),
                   ],
                   const SizedBox(height: 8),
                   TabBar(
@@ -144,7 +166,7 @@ Future<void> showAgentEnvironmentSheet(BuildContext context, BridgeController ct
                                     .map(
                                       (r) => (
                                         title: r.name,
-                                        subtitle: '${(r.sizeBytes / 1024).toStringAsFixed(1)} КБ',
+                                        subtitle: formatBytesLabel(r.sizeBytes, kbFractionDigits: 1),
                                         badge: 'rule',
                                         color: TelemetryColors.warn,
                                       ),
@@ -163,6 +185,119 @@ Future<void> showAgentEnvironmentSheet(BuildContext context, BridgeController ct
       ),
     ),
   );
+}
+
+class _BridgeMetricsCard extends StatelessWidget {
+  final BridgeMetricsInfo metrics;
+  const _BridgeMetricsCard({required this.metrics});
+
+  @override
+  Widget build(BuildContext context) {
+    final versionParts = <String>[
+      if (metrics.bridgeVersion.trim().isNotEmpty) 'v${metrics.bridgeVersion.trim()}',
+      if (metrics.gitCommit.trim().isNotEmpty) metrics.gitCommit.trim(),
+    ];
+    final versionLabel = versionParts.join(' · ');
+    final cfStatus = metrics.cloudflaredStatus.trim();
+    final cfLabel = metrics.cloudflaredPid != null
+        ? '${cfStatus.isNotEmpty ? cfStatus : 'active'} · PID ${metrics.cloudflaredPid}'
+        : (cfStatus.isNotEmpty ? cfStatus : 'off');
+    final mdnsLabel = metrics.mdnsPid != null ? 'PID ${metrics.mdnsPid}' : '—';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: TelemetryColors.bgElevated,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: metrics.ramAlertActive
+              ? TelemetryColors.danger.withValues(alpha: 0.55)
+              : TelemetryColors.border,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.monitor_heart_outlined, size: 14, color: TelemetryColors.cyan),
+              const SizedBox(width: 6),
+              const Text(
+                'Состояние Bridge',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: TelemetryColors.textPrimary,
+                ),
+              ),
+              if (versionLabel.isNotEmpty) ...[
+                const Spacer(),
+                Text(
+                  versionLabel,
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10.5,
+                    color: TelemetryColors.textDim,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (metrics.ramAlertActive) ...[
+            const SizedBox(height: 6),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: TelemetryColors.danger.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: TelemetryColors.danger.withValues(alpha: 0.55)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    size: 14,
+                    color: TelemetryColors.danger,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'RAM ALERT: ${metrics.ramAlertRssMb.toStringAsFixed(0)} МБ (порог ${metrics.ramAlertThresholdMb} МБ)',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: TelemetryColors.danger,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 12,
+            runSpacing: 5,
+            children: [
+              _StatChip('RSS', formatBytesLabel(metrics.rssBytes)),
+              _StatChip('V8 Heap', formatBytesLabel(metrics.heapUsedBytes)),
+              _StatChip(
+                'Hot LRU',
+                '${metrics.hotSessions}/${metrics.maxHotSessions} (из ${metrics.cachedSessions})',
+              ),
+              _StatChip('Watchers', '${metrics.activeFsWatchers}'),
+              _StatChip('dns-sd', mdnsLabel),
+              _StatChip('cloudflared', cfLabel),
+              _StatChip('Uptime', _formatBridgeUptime(metrics.uptimeSec)),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _StatChip extends StatelessWidget {

@@ -7,6 +7,7 @@
   let cfDirty = false;
   let activeTab = 'cockpit';
   let hostFilter = 'all'; // 'all' | 'local' | peerId
+  let statusFilter = 'all'; // 'all' | 'inbox' | 'working' | 'attention' | 'error'
   let activeConvId = null; // null when creating new chat or viewing list
   let inChatView = false;
   let activeDetail = null;
@@ -14,7 +15,10 @@
   let newChatPeerId = ''; // '' = local
   let newChatTurbo = true;
   let sendingPrompt = false;
+  let metricsPollCounter = 0;
   const imageDataCache = new Map();
+  const updatingPeerIds = new Set();
+  const MAX_IMAGE_DATA_CACHE = 48;
   const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif|svg)(?:[?#].*)?$/i;
   const USER_IMG_PATH_RE = /(?:^|:\s*|`|\()((?:file:\/\/)?(?:\/[^\s`)\]]+|\.antigravity-uploads\/[^\s`)\]]+)\.(?:png|jpe?g|webp|gif|bmp|heic|heif|svg))(?=`|\s|$|\))/gim;
 
@@ -46,6 +50,95 @@
       /[&<>"']/g,
       (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
     );
+  }
+
+  function formatTokenLimit(n) {
+    const val = Number(n);
+    if (!Number.isFinite(val) || val <= 0) return '0';
+    if (val >= 1_000_000) return `${+(val / 1_000_000).toFixed(1)}M`;
+    if (val >= 1000) return `${Math.round(val / 1000)}k`;
+    return String(Math.round(val));
+  }
+
+  function computeContextStats(summary) {
+    const tok = summary?.tokens && typeof summary.tokens === 'object' ? summary.tokens : {};
+    const num = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const ctxTok = num(tok.contextTokens);
+    const ctxLimit = num(tok.contextLimit) || 1_000_000;
+    const input = num(tok.input);
+    const output = num(tok.output);
+    const cacheRead = num(tok.cacheRead);
+    const ratio = ctxLimit > 0 ? ctxTok / ctxLimit : 0;
+    const pct = Math.max(0, Math.round(ratio * 100));
+    const barPct = Math.max(0, Math.min(100, pct));
+    const tone = ratio > 0.75 ? 'ctx-danger' : ratio >= 0.65 ? 'ctx-warn' : '';
+    return { ctxTok, ctxLimit, input, output, cacheRead, ratio, pct, barPct, tone };
+  }
+
+  function isScopedConvId(cid) {
+    const s = String(cid || '').trim();
+    if (!s || s === 'global') return false;
+    if (s.startsWith('peer:') && s.endsWith(':global')) return false;
+    return true;
+  }
+
+  function hasApprovalFor(convId, st) {
+    const target = String(convId || '').trim();
+    if (!isScopedConvId(target)) return false;
+    const list = Array.isArray(st?.pendingApprovals) ? st.pendingApprovals : [];
+    return list.some((a) => {
+      const cid = String(a?.conversationId || '').trim();
+      return isScopedConvId(cid) && cid === target;
+    });
+  }
+
+  function hasQuestionFor(sess, st) {
+    if (sess?.hasPendingQuestion) return true;
+    const target = String(sess?.id || '').trim();
+    if (!isScopedConvId(target)) return false;
+    const list = Array.isArray(st?.pendingQuestions) ? st.pendingQuestions : [];
+    return list.some((q) => {
+      const cid = String(q?.conversationId || '').trim();
+      return isScopedConvId(cid) && cid === target;
+    });
+  }
+
+  function updateActiveChatContextChip(summary) {
+    const btn = $('activeChatCtxBtn');
+    const txt = $('activeChatCtxText');
+    const fill = $('activeChatCtxFill');
+    if (!btn) return;
+    if (!activeConvId) {
+      btn.classList.add('hidden');
+      btn.classList.remove('ctx-warn', 'ctx-danger');
+      if (fill) {
+        fill.style.width = '0%';
+        fill.classList.remove('ctx-warn', 'ctx-danger');
+      }
+      return;
+    }
+    const stats = computeContextStats(summary);
+    if (stats.ctxTok > 0) {
+      const label = `${formatTokenLimit(stats.ctxTok)} / ${formatTokenLimit(stats.ctxLimit)} · ${stats.pct}%`;
+      if (txt) txt.textContent = label;
+      btn.classList.remove('hidden', 'ctx-warn', 'ctx-danger');
+      if (stats.tone) btn.classList.add(stats.tone);
+      if (fill) {
+        fill.style.width = `${stats.barPct}%`;
+        fill.classList.remove('ctx-warn', 'ctx-danger');
+        if (stats.tone) fill.classList.add(stats.tone);
+      }
+    } else {
+      btn.classList.add('hidden');
+      btn.classList.remove('ctx-warn', 'ctx-danger');
+      if (fill) {
+        fill.style.width = '0%';
+        fill.classList.remove('ctx-warn', 'ctx-danger');
+      }
+    }
   }
 
   function switchPaneTab(tab) {
@@ -94,17 +187,41 @@
     return parts.length ? parts[parts.length - 1] : 'image';
   }
 
-  async function loadSidecarImageUrl(rawPath, convId = activeConvId || '') {
+  async function loadSidecarImageUrl(
+    rawPath,
+    convId = activeConvId || '',
+    { thumb = false, maxWidth = 480 } = {},
+  ) {
     const cleanPath = normalizeImgTarget(rawPath);
     if (!cleanPath) return '';
-    const key = `${convId}|${cleanPath}`;
-    if (imageDataCache.has(key)) return imageDataCache.get(key);
+    const key = `${convId}|${cleanPath}|${thumb ? `t${maxWidth}` : 'full'}`;
+    if (imageDataCache.has(key)) {
+      const hit = imageDataCache.get(key);
+      imageDataCache.delete(key);
+      imageDataCache.set(key, hit);
+      return hit;
+    }
     const res = await apiAction(
-      { action: 'fetchImage', path: cleanPath, conversationId: convId, peerId: currentTargetPeerId() },
+      {
+        action: 'fetchImage',
+        path: cleanPath,
+        conversationId: convId,
+        peerId: currentTargetPeerId(),
+        ...(thumb ? { thumb: true, maxWidth } : {}),
+      },
       false,
     );
     if (!res?.ok || !res.base64Data) return '';
     const dataUrl = `data:${res.mimeType || 'image/png'};base64,${res.base64Data}`;
+    if (imageDataCache.has(key)) {
+      imageDataCache.delete(key);
+    } else {
+      while (imageDataCache.size >= MAX_IMAGE_DATA_CACHE) {
+        const oldestKey = imageDataCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        imageDataCache.delete(oldestKey);
+      }
+    }
     imageDataCache.set(key, dataUrl);
     return dataUrl;
   }
@@ -116,7 +233,7 @@
       const img = card.querySelector('img');
       const status = card.querySelector('.img-status');
       if (!p || !img) return;
-      loadSidecarImageUrl(p, convId).then((url) => {
+      loadSidecarImageUrl(p, convId, { thumb: true, maxWidth: 480 }).then((url) => {
         if (!url) {
           if (status) status.textContent = `Не удалось загрузить ${fileNameFromImg(p)}`;
           return;
@@ -137,7 +254,7 @@
     $('overlayTitle').textContent = caption || fileNameFromImg(rawPath);
     $('overlayBody').innerHTML = `<div class="muted-small">Загрузка изображения…</div>`;
     $('sidecarOverlay').classList.remove('hidden');
-    const url = await loadSidecarImageUrl(rawPath, convId);
+    const url = await loadSidecarImageUrl(rawPath, convId, { thumb: false });
     if (url) {
       $('overlayBody').innerHTML = `<img class="full-img" src="${url}" alt="${esc(caption)}">`;
     } else {
@@ -202,8 +319,37 @@
     return out;
   }
 
+  function updateCockpitAttentionCounters(st) {
+    const allSessions = Array.isArray(st?.sessions) ? st.sessions : [];
+    let attentionCount = 0;
+    let inboxCount = 0;
+    for (const s of allSessions) {
+      const appr = hasApprovalFor(s.id, st);
+      const ques = hasQuestionFor(s, st);
+      if (appr || ques) attentionCount += 1;
+      if (appr || ques || s.status === 'error' || s.status === 'working') inboxCount += 1;
+    }
+    const tabBadge = $('cockpitAttentionBadge');
+    if (tabBadge) {
+      if (attentionCount > 0) {
+        tabBadge.textContent = String(attentionCount);
+        tabBadge.classList.remove('hidden');
+      } else {
+        tabBadge.classList.add('hidden');
+      }
+    }
+    return { attentionCount, inboxCount };
+  }
+
   function renderCockpitSessions(st) {
     const peers = st.lanPeers || [];
+    if (
+      hostFilter !== 'all' &&
+      hostFilter !== 'local' &&
+      !peers.some((p) => p.peerId === hostFilter)
+    ) {
+      hostFilter = 'all';
+    }
     const filterBar = $('hostFilterBar');
     const filterItems = [
       { id: 'all', label: 'Все чаты' },
@@ -226,17 +372,88 @@
       });
     });
 
-    const allSessions = st.sessions || [];
-    const filtered = allSessions.filter((s) => {
-      if (hostFilter === 'all') return true;
-      if (hostFilter === 'local') return !s.isRemotePeer;
-      return s.hostId === hostFilter;
+    const allSessions = Array.isArray(st.sessions) ? st.sessions : [];
+    updateCockpitAttentionCounters(st);
+
+    const decorated = allSessions.map((s) => {
+      const hasApproval = hasApprovalFor(s.id, st);
+      const hasQuestion = hasQuestionFor(s, st);
+      const needsAttention = hasApproval || hasQuestion;
+      const priority = needsAttention ? 0 : s.status === 'error' ? 1 : s.status === 'working' ? 2 : 3;
+      const updatedMs = Number.isFinite(Number(s.updatedAtMs)) ? Number(s.updatedAtMs) : 0;
+      return { s, hasApproval, hasQuestion, needsAttention, priority, updatedMs };
     });
+
+    const hostScoped = decorated.filter(({ s }) => {
+      if (hostFilter === 'local' && s.isRemotePeer) return false;
+      if (hostFilter !== 'all' && hostFilter !== 'local' && s.hostId !== hostFilter) return false;
+      return true;
+    });
+
+    let scopedInboxCount = 0;
+    let scopedAttentionCount = 0;
+    let scopedWorkingCount = 0;
+    let scopedErrorCount = 0;
+    for (const item of hostScoped) {
+      if (item.needsAttention) scopedAttentionCount += 1;
+      if (item.needsAttention || item.s.status === 'error' || item.s.status === 'working') {
+        scopedInboxCount += 1;
+      }
+      if (item.s.status === 'working') scopedWorkingCount += 1;
+      if (item.s.status === 'error') scopedErrorCount += 1;
+    }
+
+    const statusBar = $('statusFilterBar');
+    if (statusBar) {
+      const statusItems = [
+        { id: 'all', label: 'Все', alert: false },
+        { id: 'inbox', label: `Входящие (${scopedInboxCount})`, alert: scopedInboxCount > 0 },
+        {
+          id: 'working',
+          label: scopedWorkingCount > 0 ? `В работе (${scopedWorkingCount})` : 'В работе',
+          alert: false,
+        },
+        {
+          id: 'attention',
+          label: `Внимание (${scopedAttentionCount})`,
+          alert: scopedAttentionCount > 0,
+        },
+        {
+          id: 'error',
+          label: scopedErrorCount > 0 ? `Ошибки (${scopedErrorCount})` : 'Ошибки',
+          alert: false,
+        },
+      ];
+      statusBar.innerHTML = statusItems
+        .map(
+          (f) =>
+            `<button type="button" class="filter-chip${statusFilter === f.id ? ' active' : ''}${f.alert ? ' has-alert' : ''}" data-status-filter="${esc(f.id)}">${esc(f.label)}</button>`,
+        )
+        .join('');
+      statusBar.querySelectorAll('[data-status-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          statusFilter = btn.dataset.statusFilter;
+          if (lastStatus) renderCockpitSessions(lastStatus);
+        });
+      });
+    }
+
+    const filtered = hostScoped.filter(({ s, needsAttention }) => {
+      if (statusFilter === 'inbox') return needsAttention || s.status === 'error' || s.status === 'working';
+      if (statusFilter === 'working') return s.status === 'working';
+      if (statusFilter === 'attention') return needsAttention;
+      if (statusFilter === 'error') return s.status === 'error';
+      return true;
+    });
+
+    if (statusFilter === 'inbox') {
+      filtered.sort((a, b) => a.priority - b.priority || b.updatedMs - a.updatedMs);
+    }
 
     const listEl = $('cockpitSessionsList');
     if (!filtered.length) {
       listEl.innerHTML = `<div class="card"><div class="muted-small">${
-        peers.length === 0 && hostFilter !== 'local'
+        peers.length === 0 && hostFilter !== 'local' && statusFilter === 'all'
           ? 'Нет чатов. Подключите другую машину во вкладке «LAN Машины» или начните новый чат.'
           : 'Нет чатов для выбранного фильтра.'
       }</div></div>`;
@@ -244,16 +461,28 @@
     }
 
     listEl.innerHTML = filtered
-      .map((s) => {
+      .map(({ s, hasApproval, hasQuestion, needsAttention }) => {
         const hostTag = s.isRemotePeer
           ? `<span class="host-pill">💻 ${esc(s.hostName || 'LAN')}</span>`
           : `<span class="host-pill local">Локально</span>`;
-        const statusCls = s.status === 'working' ? 'status-working' : '';
+        const badgesHtml =
+          (hasApproval ? `<span class="badge-warn-xs">Approval</span>` : '') +
+          (hasQuestion ? `<span class="badge-question-xs">Вопрос</span>` : '');
+        const statusCls =
+          s.status === 'working' ? 'status-working' : s.status === 'error' ? 'status-error' : '';
+        const itemCls = needsAttention
+          ? ' needs-attention'
+          : s.status === 'error'
+            ? ' is-error'
+            : '';
         return `
-          <button type="button" class="session-item" data-open-conv="${esc(s.id)}">
+          <button type="button" class="session-item${itemCls}" data-open-conv="${esc(s.id)}">
             <div class="session-top">
               <span class="session-title">${esc(s.title || s.id)}</span>
-              ${hostTag}
+              <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
+                ${badgesHtml}
+                ${hostTag}
+              </div>
             </div>
             <div class="device-meta">
               <span class="${statusCls}">${esc(s.status || 'idle')}</span>
@@ -318,6 +547,8 @@
     $('cockpitSessionsView').classList.add('hidden');
     $('cockpitChatView').classList.remove('hidden');
     $('remoteToolsDrawer').classList.add('hidden');
+    $('handoffChatBtn')?.classList.remove('hidden');
+    updateActiveChatContextChip(null);
     $('chatStepsList').innerHTML = `<div class="muted-small">Загрузка истории чата…</div>`;
     renderModelAndHostSelectors();
     await refreshActiveChat(true);
@@ -336,10 +567,12 @@
     $('cockpitSessionsView').classList.add('hidden');
     $('cockpitChatView').classList.remove('hidden');
     $('remoteToolsDrawer').classList.add('hidden');
+    $('handoffChatBtn')?.classList.add('hidden');
     $('activeChatTitle').textContent = newChatTurbo ? 'Новый Турбо-чат' : 'Новый чат';
     $('activeChatMeta').textContent = `Машина: ${currentHostLabel()}`;
     $('stopRemoteChatBtn').classList.add('hidden');
     $('chatArtifactsBar').classList.add('hidden');
+    updateActiveChatContextChip(null);
     $('chatStepsList').innerHTML = `<div class="muted-small">Выберите машину сверху и напишите промпт — чат запустится прямо на ней.</div>`;
     renderModelAndHostSelectors();
     $('remotePromptInput').focus();
@@ -356,6 +589,7 @@
     $('activeChatTitle').textContent = sum.title || activeConvId;
     $('activeChatMeta').textContent = `${sum.isRemotePeer ? `💻 ${sum.hostName}` : 'Локально'} · ${sum.status || 'idle'}${sum.workspaceName ? ` · ${sum.workspaceName}` : ''}`;
     $('stopRemoteChatBtn').classList.toggle('hidden', sum.status !== 'working');
+    updateActiveChatContextChip(sum);
     renderModelAndHostSelectors();
 
     // Artifacts bar
@@ -460,8 +694,181 @@
     });
   }
 
+  function formatUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    if (s >= 86400) return `${Math.floor(s / 86400)}д ${Math.floor((s % 86400) / 3600)}ч`;
+    if (s >= 3600) return `${Math.floor(s / 3600)}ч ${Math.floor((s % 3600) / 60)}м`;
+    if (s >= 60) return `${Math.floor(s / 60)}м`;
+    return `${s}с`;
+  }
+
+  function openContextOverlay() {
+    if (!activeConvId) return;
+    const sess =
+      activeDetail?.summary ||
+      (lastStatus?.sessions || []).find((s) => s.id === activeConvId) ||
+      null;
+    const stats = computeContextStats(sess);
+    const fmt = (n) => esc((Number.isFinite(Number(n)) ? Math.round(Number(n)) : 0).toLocaleString('ru-RU'));
+    $('overlayTitle').textContent = 'Контекст сессии';
+    $('overlayBody').innerHTML =
+      `<div class="ctx-overlay-wrap">` +
+      `<div class="ctx-stats-grid">` +
+      `<span class="ctx-stat-label">Контекст</span><span class="ctx-stat-val">${fmt(stats.ctxTok)} / ${fmt(stats.ctxLimit)}</span>` +
+      `<span class="ctx-stat-label">Заполнение</span><span class="ctx-stat-val">${esc(stats.pct)}%</span>` +
+      `<span class="ctx-stat-label">Input</span><span class="ctx-stat-val">${fmt(stats.input)}</span>` +
+      `<span class="ctx-stat-label">Output</span><span class="ctx-stat-val">${fmt(stats.output)}</span>` +
+      `<span class="ctx-stat-label">Cache Read</span><span class="ctx-stat-val">${fmt(stats.cacheRead)}</span>` +
+      `</div>` +
+      `<span class="ctx-bar ctx-bar-lg"><span class="ctx-bar-fill${stats.tone ? ` ${esc(stats.tone)}` : ''}" style="width:${esc(stats.barPct)}%"></span></span>` +
+      (stats.ratio > 0.75
+        ? `<div class="ctx-warn-box">Контекст заполнен более чем на 75%. Рекомендуется сжать историю (/compact) или продолжить в новом чате с саммари.</div>`
+        : '') +
+      `<div id="ctxOverlayMsg" class="muted-small hidden"></div>` +
+      `<div class="stack">` +
+      `<button type="button" id="ctxOverlayCompactBtn" class="btn-ghost sm">Сжать (/compact)</button>` +
+      `<button type="button" id="ctxOverlayHandoffBtn" class="btn-primary sm">Новый чат с саммари</button>` +
+      `</div>` +
+      `</div>`;
+    $('sidecarOverlay').classList.remove('hidden');
+
+    $('ctxOverlayCompactBtn')?.addEventListener('click', async () => {
+      const btn = $('ctxOverlayCompactBtn');
+      const hBtn = $('ctxOverlayHandoffBtn');
+      const convId = activeConvId;
+      if (!convId) return;
+      if (btn) btn.disabled = true;
+      if (hBtn) hBtn.disabled = true;
+      $('sidecarOverlay').classList.add('hidden');
+      await callBridgeRpc('chat.send', { conversationId: convId, prompt: '/compact' });
+      await refreshActiveChat(true);
+      void poll();
+    });
+
+    $('ctxOverlayHandoffBtn')?.addEventListener('click', async () => {
+      const cBtn = $('ctxOverlayCompactBtn');
+      const hBtn = $('ctxOverlayHandoffBtn');
+      const msgEl = $('ctxOverlayMsg');
+      const convId = activeConvId;
+      if (!convId) return;
+      if (cBtn) cBtn.disabled = true;
+      if (hBtn) hBtn.disabled = true;
+      if (msgEl) {
+        msgEl.className = 'muted-small';
+        msgEl.textContent = 'Создание нового чата с саммари…';
+        msgEl.classList.remove('hidden');
+      }
+      try {
+        const curSess =
+          activeDetail?.summary ||
+          (lastStatus?.sessions || []).find((s) => s.id === convId) ||
+          null;
+        const res = await callBridgeRpc('session.handoff', {
+          sourceConversationId: convId,
+          targetPeerId: curSess?.isRemotePeer ? (curSess.hostId || '') : '',
+          targetWorkspace: curSess?.workspaceHint || '',
+          includeSummary: true,
+          model: curSess?.model || '',
+          turbo: true,
+        });
+        const payload = res?.payload || {};
+        if (!res?.ok || !payload.ok) {
+          if (msgEl) {
+            msgEl.className = 'error-inline';
+            msgEl.textContent = payload?.error || payload?.message || 'Не удалось создать чат с саммари';
+          }
+          if (cBtn) cBtn.disabled = false;
+          if (hBtn) hBtn.disabled = false;
+          return;
+        }
+        $('sidecarOverlay').classList.add('hidden');
+        if (payload.targetConversationId) {
+          await openCockpitChat(payload.targetConversationId);
+        }
+        void poll();
+      } catch (err) {
+        if (msgEl) {
+          msgEl.className = 'error-inline';
+          msgEl.textContent = err?.message || 'Ошибка при создании чата';
+        }
+        if (cBtn) cBtn.disabled = false;
+        if (hBtn) hBtn.disabled = false;
+      }
+    });
+  }
+
+  function openHandoffOverlay() {
+    if (!activeConvId || !lastStatus) return;
+    const peers = (lastStatus.lanPeers || []).filter((p) => p.status === 'connected');
+    const sourceLabel = currentHostLabel();
+    const targetOptions = [
+      `<option value="">Этот ПК (${esc(lastStatus.machineName || 'local')})</option>`,
+      ...peers.map((p) => `<option value="${esc(p.peerId)}">💻 ${esc(p.machineName)}</option>`),
+    ].join('');
+
+    $('overlayTitle').textContent = `Перебросить чат (${sourceLabel})`;
+    $('overlayBody').innerHTML = `
+      <form id="handoffForm" class="handoff-form">
+        <div class="field-label">Целевая машина</div>
+        <select id="handoffTargetPeer" class="select-compact">${targetOptions}</select>
+        <div class="field-label">Workspace на цели (необязательно)</div>
+        <input id="handoffWorkspace" type="text" class="input-compact" placeholder="Оставьте пустым для workspace по умолчанию">
+        <label class="handoff-check"><input id="handoffSummaryChk" type="checkbox" checked> Включить краткую сводку чата</label>
+        <label class="handoff-check"><input id="handoffPatchChk" type="checkbox"> Приложить git patch изменений</label>
+        <div class="field-label">Дополнительная инструкция (необязательно)</div>
+        <textarea id="handoffExtraPrompt" rows="3" class="input-compact" placeholder="Например: продолжи реализацию и прогони тесты"></textarea>
+        <div id="handoffStatusMsg" class="muted-small hidden"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
+          <button type="button" id="handoffCancelBtn" class="btn-ghost sm">Отмена</button>
+          <button type="submit" id="handoffSubmitBtn" class="btn-primary sm">Перебросить</button>
+        </div>
+      </form>
+    `;
+    $('sidecarOverlay').classList.remove('hidden');
+    $('handoffCancelBtn')?.addEventListener('click', () =>
+      $('sidecarOverlay').classList.add('hidden'),
+    );
+    $('handoffForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submitBtn = $('handoffSubmitBtn');
+      const msgEl = $('handoffStatusMsg');
+      submitBtn.disabled = true;
+      msgEl.classList.remove('hidden');
+      msgEl.className = 'muted-small';
+      msgEl.textContent = 'Перенос контекста и запуск нового чата…';
+      try {
+        const res = await callBridgeRpc('session.handoff', {
+          sourceConversationId: activeConvId,
+          targetPeerId: $('handoffTargetPeer').value || '',
+          targetWorkspace: $('handoffWorkspace').value.trim(),
+          includeSummary: $('handoffSummaryChk').checked,
+          includeGitPatch: $('handoffPatchChk').checked,
+          extraPrompt: $('handoffExtraPrompt').value.trim(),
+          turbo: true,
+        });
+        const payload = res?.payload || {};
+        if (!res?.ok || !payload.ok) {
+          msgEl.className = 'error-inline';
+          msgEl.textContent = payload?.error || payload?.message || 'Не удалось перебросить чат';
+          submitBtn.disabled = false;
+          return;
+        }
+        $('sidecarOverlay').classList.add('hidden');
+        if (payload.targetConversationId) {
+          await openCockpitChat(payload.targetConversationId);
+        }
+        void poll();
+      } catch (err) {
+        msgEl.className = 'error-inline';
+        msgEl.textContent = err?.message || 'Ошибка при переброске';
+        submitBtn.disabled = false;
+      }
+    });
+  }
+
   function renderPeersTab(st) {
     const peers = st.lanPeers || [];
+    const localCommit = st.bridgeHealth?.gitCommit || '';
     $('peersTabCount').textContent = String(peers.length);
     $('pairedPeersCount').textContent = String(peers.length);
     const onlineCount = peers.filter((p) => p.status === 'connected').length;
@@ -479,24 +886,52 @@
       return;
     }
     listEl.innerHTML = peers
-      .map(
-        (p) => `
+      .map((p) => {
+        const h = p.health && typeof p.health === 'object' ? p.health : null;
+        const isOutdated = Boolean(localCommit && h?.gitCommit && h.gitCommit !== localCommit);
+        const rssLabel = h && Number.isFinite(Number(h.rssMb)) ? String(Number(h.rssMb)) : '?';
+        const latencyVal =
+          p.latencyMs !== null &&
+          p.latencyMs !== undefined &&
+          p.latencyMs !== '' &&
+          Number.isFinite(Number(p.latencyMs))
+            ? Number(p.latencyMs)
+            : 0;
+        const sessionCountVal = Number.isFinite(Number(p.sessionCount))
+          ? Math.max(0, Math.floor(Number(p.sessionCount)))
+          : 0;
+        const healthHtml = h
+          ? `<div class="peer-health-line">` +
+            (h.gitCommit ? `<span>${esc(h.gitCommit)}</span>` : '') +
+            (isOutdated ? ` <span class="badge-warn-xs">⚠ устарел</span>` : '') +
+            ` · <span class="${h.ramAlert ? 'badge-danger-xs' : ''}">${esc(rssLabel)} МБ</span>` +
+            ` · <span>аптайм ${esc(formatUptime(h.uptimeSec))}</span>` +
+            `</div>`
+          : '';
+        const isUpdating = updatingPeerIds.has(p.peerId);
+        const updateBtnHtml =
+          h?.canRemoteUpdate === true && p.status === 'connected'
+            ? `<button type="button" class="btn-ghost xs" data-update-peer="${esc(p.peerId)}" data-peer-name="${esc(p.machineName)}"${isUpdating ? ' disabled' : ''}>${isUpdating ? 'Обновление…' : 'Обновить мост'}</button>`
+            : '';
+        return `
       <div class="device-row">
         <div style="min-width:0;flex:1">
           <div class="device-name">
             ${p.status === 'connected' ? '🟢' : p.status === 'connecting' ? '🟡' : '⚪'} ${esc(p.machineName)}
           </div>
           <div class="device-meta">
-            ${esc(p.lanUrl)}${p.latencyMs ? ` · ${p.latencyMs}ms` : ''} · чатов: ${p.sessionCount || 0}
+            ${esc(p.lanUrl)}${latencyVal > 0 ? ` · ${esc(latencyVal)}ms` : ''} · чатов: ${esc(sessionCountVal)}
           </div>
+          ${healthHtml}
           ${p.lastError ? `<div class="error-inline">${esc(p.lastError)}</div>` : ''}
         </div>
-        <div style="display:flex;gap:5px">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
+          ${updateBtnHtml}
           <button type="button" class="btn-ghost xs" data-open-peer="${esc(p.peerId)}">Чаты</button>
           <button type="button" class="btn-danger-xs" data-remove-peer="${esc(p.peerId)}">Отвязать</button>
         </div>
-      </div>`,
-      )
+      </div>`;
+      })
       .join('');
 
     listEl.querySelectorAll('[data-open-peer]').forEach((btn) => {
@@ -507,6 +942,38 @@
         $('cockpitSessionsView').classList.remove('hidden');
         switchPaneTab('cockpit');
         if (lastStatus) renderCockpitSessions(lastStatus);
+      });
+    });
+    listEl.querySelectorAll('[data-update-peer]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const peerId = btn.dataset.updatePeer;
+        const machineName = btn.dataset.peerName || peerId;
+        if (updatingPeerIds.has(peerId)) return;
+        if (!window.confirm(`Обновить Antigravity Bridge на «${machineName}» (git pull + install)?`)) {
+          return;
+        }
+        updatingPeerIds.add(peerId);
+        btn.disabled = true;
+        btn.textContent = 'Обновление…';
+        try {
+          const res = await callBridgeRpc('peers.update', { peerId });
+          const payload = res?.payload || {};
+          if (!res?.ok || !payload.ok) {
+            window.alert(`Ошибка обновления ${machineName}: ${payload?.error || payload?.message || 'неизвестная ошибка'}`);
+          } else {
+            window.alert(
+              `Мост на «${machineName}» обновлён (${payload.previousCommit || '?'} → ${payload.newCommit || '?'}) и перезапускается.`,
+            );
+          }
+          void poll();
+        } catch (err) {
+          window.alert(`Ошибка обновления ${machineName}: ${err?.message || 'неизвестная ошибка'}`);
+        } finally {
+          updatingPeerIds.delete(peerId);
+          btn.disabled = false;
+          btn.textContent = 'Обновить мост';
+          if (lastStatus) renderPeersTab(lastStatus);
+        }
       });
     });
     listEl.querySelectorAll('[data-remove-peer]').forEach((btn) => {
@@ -715,6 +1182,10 @@
     if (!inChatView) {
       renderCockpitSessions(st);
     } else {
+      updateCockpitAttentionCounters(st);
+      updateActiveChatContextChip(
+        activeDetail?.summary || (st.sessions || []).find((s) => s.id === activeConvId) || null,
+      );
       renderModelAndHostSelectors();
     }
   }
@@ -729,6 +1200,8 @@
   $('backToSessionsBtn')?.addEventListener('click', () => {
     inChatView = false;
     activeConvId = null;
+    activeDetail = null;
+    updateActiveChatContextChip(null);
     $('cockpitChatView').classList.add('hidden');
     $('cockpitSessionsView').classList.remove('hidden');
     if (lastStatus) renderCockpitSessions(lastStatus);
@@ -759,6 +1232,8 @@
     await callBridgeRpc('chat.stop', { conversationId: activeConvId });
     await refreshActiveChat(false);
   });
+  $('activeChatCtxBtn')?.addEventListener('click', openContextOverlay);
+  $('handoffChatBtn')?.addEventListener('click', openHandoffOverlay);
   $('toggleToolsDrawerBtn')?.addEventListener('click', () => {
     const drawer = $('remoteToolsDrawer');
     drawer.classList.toggle('hidden');
@@ -924,6 +1399,25 @@
     });
   });
 
+  function renderBridgeMetrics(metrics) {
+    const bar = $('bridgeMetricsBar');
+    if (!bar) return;
+    if (!metrics || !metrics.memory) {
+      bar.classList.add('hidden');
+      return;
+    }
+    const rssMb = metrics.ramAlert?.rssMb ?? (metrics.memory.rssBytes / 1048576).toFixed(1);
+    const heapMb = (metrics.memory.heapUsedBytes / 1048576).toFixed(1);
+    const watchers = metrics.brain?.activeFsWatchers ?? 0;
+    const mdnsState = metrics.childProcesses?.mdnsPid ? 'on' : 'off';
+    const cfState = metrics.childProcesses?.cloudflaredStatus || 'off';
+    const alertActive = Boolean(metrics.ramAlert?.active);
+    const prefix = alertActive ? '⚠ RAM ' : '';
+    bar.textContent = `${prefix}RSS ${rssMb}MB · Heap ${heapMb}MB · Watchers ${watchers} · dns-sd ${mdnsState} · CF ${cfState}`;
+    bar.classList.toggle('alert', alertActive);
+    bar.classList.remove('hidden');
+  }
+
   async function poll() {
     try {
       const st = await apiGet('/api/status');
@@ -931,6 +1425,14 @@
       if (inChatView && activeConvId) {
         await refreshActiveChat(false);
       }
+      if (metricsPollCounter % 5 === 0) {
+        void callBridgeRpc('host.metrics')
+          .then((res) => {
+            if (res?.payload?.metrics) renderBridgeMetrics(res.payload.metrics);
+          })
+          .catch(() => {});
+      }
+      metricsPollCounter += 1;
     } catch {}
   }
 

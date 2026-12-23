@@ -252,6 +252,14 @@ export class AgentDriver {
     return this.#workspaceOps.getFileDiff(filePath, workspacePath);
   }
 
+  readWorkspaceFile(opts = {}) {
+    return this.#workspaceOps.readFile(opts);
+  }
+
+  getWorkspaceDiffPatch(workspacePath = this.defaultWorkspace, opts = {}) {
+    return this.#workspaceOps.getWorkspaceDiffPatch(workspacePath, opts);
+  }
+
   runQuickCommand(command, workspacePath = this.defaultWorkspace, timeoutMs = 25000) {
     return this.#workspaceOps.runQuickCommand(command, workspacePath, timeoutMs);
   }

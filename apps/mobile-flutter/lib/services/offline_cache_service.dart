@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/remote_models.dart';
+import 'rpc_transport.dart';
 
 /// Bounded local cache for instant 0ms cold launch and full offline reading of
 /// sessions, steps, workspaces, pinned sessions, and Markdown plan artifacts.
@@ -13,13 +14,20 @@ class OfflineCacheService {
   static const String _detailPrefix = 'agy_cache_detail_v1_';
   static const String _artifactLruKey = 'agy_cache_artifact_lru_v1';
   static const String _artifactPrefix = 'agy_cache_artifact_v1_';
+  static const String _draftsPrefix = 'agy_drafts_v1_';
+  static const String _pendingPromptsPrefix = 'agy_pending_prompts_v1_';
 
   static const int maxCachedSessions = 18;
   static const int maxStepsPerCachedSession = 120;
   static const int maxCachedArtifacts = 30;
   static const int maxArtifactChars = 260000;
+  static const int maxCachedDrafts = 30;
+  static const int maxDraftChars = 16384;
+  static const int maxCachedPendingPrompts = 25;
 
   final Map<String, String> _searchPreviewBySession = {};
+  final Map<String, Future<void>> _draftWriteChains = {};
+  final Map<String, Future<void>> _pendingWriteChains = <String, Future<void>>{};
 
   Future<Set<String>> loadPinnedSessions() async {
     final prefs = await SharedPreferences.getInstance();
@@ -199,5 +207,124 @@ class OfflineCacheService {
       await prefs.remove('$_artifactPrefix$evicted');
     }
     await prefs.setStringList(_artifactLruKey, lru);
+  }
+
+  Future<Map<String, String>> loadDrafts(String machineId) async {
+    if (machineId.isEmpty) return <String, String>{};
+    await (_draftWriteChains[machineId] ?? Future<void>.value()).catchError((_) {});
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('$_draftsPrefix$machineId');
+    if (raw == null || raw.isEmpty) return <String, String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return <String, String>{};
+      final out = <String, String>{};
+      for (final entry in decoded.entries) {
+        final key = entry.key.toString();
+        final value = entry.value?.toString() ?? '';
+        if (value.trim().isEmpty) continue;
+        out[key] = value.length > maxDraftChars ? value.substring(0, maxDraftChars) : value;
+      }
+      return out;
+    } catch (_) {
+      return <String, String>{};
+    }
+  }
+
+  Future<void> saveDraft(String machineId, String sessionKey, String text) {
+    if (machineId.isEmpty) return Future.value();
+    final prev = _draftWriteChains[machineId] ?? Future<void>.value();
+    final next = prev.catchError((_) {}).then((_) async {
+      final key = '$_draftsPrefix$machineId';
+      final prefs = await SharedPreferences.getInstance();
+      final current = <String, String>{};
+      final raw = prefs.getString(key);
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            for (final entry in decoded.entries) {
+              final k = entry.key.toString();
+              final v = entry.value?.toString() ?? '';
+              if (v.trim().isNotEmpty) {
+                current[k] = v.length > maxDraftChars ? v.substring(0, maxDraftChars) : v;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (text.trim().isEmpty) {
+        current.remove(sessionKey);
+      } else {
+        final clipped = text.length > maxDraftChars ? text.substring(0, maxDraftChars) : text;
+        current.remove(sessionKey);
+        current[sessionKey] = clipped;
+      }
+      while (current.length > maxCachedDrafts) {
+        current.remove(current.keys.first);
+      }
+      if (current.isEmpty) {
+        await prefs.remove(key);
+      } else {
+        await prefs.setString(key, jsonEncode(current));
+      }
+    });
+    _draftWriteChains[machineId] = next;
+    return next.whenComplete(() {
+      if (identical(_draftWriteChains[machineId], next)) {
+        _draftWriteChains.remove(machineId);
+      }
+    });
+  }
+
+  Future<List<PendingOutboundPrompt>> loadPendingPrompts(String machineId) async {
+    if (machineId.isEmpty) return const <PendingOutboundPrompt>[];
+    await (_pendingWriteChains[machineId] ?? Future<void>.value()).catchError((_) {});
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('$_pendingPromptsPrefix$machineId');
+    if (raw == null || raw.isEmpty) return const <PendingOutboundPrompt>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const <PendingOutboundPrompt>[];
+      final seen = <String>{};
+      final out = <PendingOutboundPrompt>[];
+      for (final item in decoded.whereType<Map>()) {
+        final parsed = PendingOutboundPrompt.fromJson(Map<String, dynamic>.from(item));
+        if (parsed.reqId.isEmpty || parsed.prompt.trim().isEmpty) continue;
+        if (!seen.add(parsed.reqId)) continue;
+        out.add(parsed);
+      }
+      if (out.length > maxCachedPendingPrompts) {
+        return out.sublist(out.length - maxCachedPendingPrompts);
+      }
+      return out;
+    } catch (_) {
+      return const <PendingOutboundPrompt>[];
+    }
+  }
+
+  Future<void> savePendingPrompts(String machineId, List<PendingOutboundPrompt> items) {
+    if (machineId.isEmpty) return Future.value();
+    final snapshot = List<PendingOutboundPrompt>.from(items);
+    final prev = _pendingWriteChains[machineId] ?? Future<void>.value();
+    final next = prev.catchError((_) {}).then((_) async {
+      final key = '$_pendingPromptsPrefix$machineId';
+      final prefs = await SharedPreferences.getInstance();
+      if (snapshot.isEmpty) {
+        await prefs.remove(key);
+        return;
+      }
+      final tail = snapshot.length > maxCachedPendingPrompts
+          ? snapshot.sublist(snapshot.length - maxCachedPendingPrompts)
+          : snapshot;
+      await prefs.setString(key, jsonEncode(tail.map((e) => e.toJson()).toList()));
+    });
+    _pendingWriteChains[machineId] = next;
+    return next.whenComplete(() {
+      if (identical(_pendingWriteChains[machineId], next)) {
+        _pendingWriteChains.remove(machineId);
+      }
+    });
   }
 }

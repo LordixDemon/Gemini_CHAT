@@ -150,7 +150,11 @@ export function renderLinuxSystemdUnit({
     nodeBin,
     ...buildDaemonArgs({ daemonScript, logFile: '', bundlePath, port, workspace }),
   ];
-  const envLines = [];
+  const home = homedir();
+  const linuxPath = `${join(home, '.gemini', 'bin')}:${join(home, '.local', 'bin')}:/usr/local/bin:/usr/bin:/bin`;
+  const envLines = [
+    `Environment=${systemdQuote(`PATH=${linuxPath}`)}`,
+  ];
   if (repoDir) envLines.push(`Environment=${systemdQuote(`AGY_BRIDGE_REPO_DIR=${repoDir}`)}`);
   if (allowRemoteUpdate) envLines.push('Environment=AGY_ALLOW_REMOTE_UPDATE=1');
 
@@ -358,7 +362,8 @@ function main() {
     chmodSync(installedDaemon, 0o755);
     writeFileSync(unitPath, unitContent, 'utf-8');
     execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'inherit' });
-    execFileSync('systemctl', ['--user', 'enable', '--now', LINUX_UNIT], { stdio: 'inherit' });
+    execFileSync('systemctl', ['--user', 'enable', LINUX_UNIT], { stdio: 'inherit' });
+    execFileSync('systemctl', ['--user', 'restart', LINUX_UNIT], { stdio: 'inherit' });
     console.log(`[install-daemon] Installed & started systemd user unit: ${unitPath}`);
     return;
   }
